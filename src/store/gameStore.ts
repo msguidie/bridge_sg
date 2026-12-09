@@ -8,11 +8,18 @@ import type {
   LobbyState,
   Account,
   ActionResult,
+  AnonLabels,
+  LiveTable,
+  RematchInfo,
   ReplayData,
+  ReplayFrame,
   ReplayIndexEntry,
+  SpectatePayload,
+  TableOptions,
 } from '../types';
 import { SERVER_URL, CONNECTION_CONFIG } from '../constants';
 import { fetchReplay, fetchReplayList } from '../replay/replayApi';
+import { forgetSeasons } from '../seasons/seasonData';
 
 export interface Toast {
   id: string;
@@ -23,6 +30,33 @@ export interface Toast {
 interface LobbyResponse {
   action: string;
   lobbyState?: LobbyState;
+  error?: string;
+}
+
+// A live table as a spectator sees it: every frame so far (the same frames a
+// replay has), extended as the game goes on.
+export interface SpectateState {
+  roomId: string;
+  frames: ReplayFrame[];
+  over: boolean;
+  mult: number;
+  rematch: boolean;
+  anon: AnonLabels | null;
+  reveal: SpectatePayload['reveal'];
+  rematchInfo: RematchInfo | null;
+  nextRoomId: string | null; // the table that started after this one
+  ended: string | null; // closed before the end (why)
+}
+
+// Side-by-side replays of a historical rematch: [this game, the original].
+export interface CompareState {
+  ids: [string, string];
+  replays: [ReplayData | null, ReplayData | null];
+  errors: [string | null, string | null];
+}
+
+interface SpectateAck extends Partial<SpectatePayload> {
+  ok?: boolean;
   error?: string;
 }
 
@@ -71,6 +105,9 @@ interface GameStore {
   playerIndex: number;
 
   lobbyPlayers: LobbyPlayer[];
+  lobbyOptions: TableOptions;
+  lobbyStarting: boolean;
+  rematchPool: number;
   gameState: GameState | null;
   lastActionResult: ActionResult | null;
   reconnectAttempts: number;
@@ -83,6 +120,19 @@ interface GameStore {
   currentReplay: ReplayData | null;
   replayLoading: boolean;
   replayError: string | null;
+  replayReturn: AppPhase; // where closing a replay goes back to
+  compare: CompareState | null;
+
+  // ── Live tables / spectating ──
+  liveTables: LiveTable[];
+  spectate: SpectateState | null;
+  spectateLoading: boolean;
+  spectateError: string | null;
+
+  // Player profile (opened from any avatar outside a game)
+  profile: { username: string; avatarSeed?: number } | null;
+  openProfile: (username: string, avatarSeed?: number) => void;
+  closeProfile: () => void;
 
   connectToServer: () => Promise<void>;
   login: (username: string) => Promise<boolean>;
@@ -92,6 +142,8 @@ interface GameStore {
   enterLobby: () => void;
   leaveLobby: () => void;
   toggleReady: () => void;
+  setTableOption: (key: keyof TableOptions, value: boolean) => void;
+  toggleAnon: () => void;
   sendAction: (action: Record<string, unknown>, onComplete?: (success: boolean) => void) => void;
   returnToLobby: () => void;
   quitRoom: () => void;
@@ -101,14 +153,21 @@ interface GameStore {
 
   openReplayBrowser: () => void;
   refreshReplayList: () => Promise<void>;
-  openReplay: (id: string) => Promise<void>;
+  openReplay: (id: string, returnTo?: AppPhase) => Promise<void>;
   closeReplayViewer: () => void;
   closeReplayBrowser: () => void;
+  openCompare: (currentId: string, originalId: string, returnTo?: AppPhase) => Promise<void>;
+  closeCompare: () => void;
+
+  openLive: (roomId?: string) => Promise<void>;
+  leaveLive: () => void;
 }
 
 const useGameStore = create<GameStore>((set, get) => {
   let replayListRequest = 0;
   let replayRequest = 0;
+  let compareRequest = 0;
+  let spectateRequest = 0;
   let lastRelogin = 0;
 
   function showToast(message: string, type: Toast['type'] = 'info') {
@@ -121,7 +180,75 @@ const useGameStore = create<GameStore>((set, get) => {
 
   function applyLobbyState(lobbyState?: LobbyState) {
     if (!lobbyState) return;
-    set({ lobbyPlayers: lobbyState.players });
+    set({
+      lobbyPlayers: lobbyState.players,
+      ...(lobbyState.options ? { lobbyOptions: lobbyState.options } : {}),
+      lobbyStarting: !!lobbyState.starting,
+      rematchPool: lobbyState.rematchPool ?? 0,
+    });
+  }
+
+  function spectateFrom(payload: Partial<SpectatePayload>, previous: SpectateState | null): SpectateState {
+    return {
+      roomId: payload.roomId!,
+      frames: payload.frames ?? [],
+      over: !!payload.over,
+      mult: payload.mult ?? 1,
+      rematch: !!payload.rematch,
+      anon: payload.anon ?? null,
+      reveal: payload.reveal ?? null,
+      rematchInfo: payload.rematchInfo ?? null,
+      nextRoomId: previous && previous.roomId === payload.roomId ? previous.nextRoomId : null,
+      ended: null,
+    };
+  }
+
+  // Asks for every frame of a live table (and subscribes to the new ones).
+  function joinSpectate(roomId?: string): Promise<SpectateAck | null> {
+    const { socket } = get();
+    if (!socket?.connected) return Promise.resolve(null);
+    return new Promise(resolve => {
+      socket
+        .timeout(CONNECTION_CONFIG.ACK_TIMEOUT)
+        .emit('spectate_join', roomId ? { roomId } : {}, (err: Error | null, res: SpectateAck) =>
+          resolve(err ? null : res),
+        );
+    });
+  }
+
+  // Frames are numbered: new ones extend the list, a gap means some were
+  // missed (a hiccup or a stay in the background), so fetch them all again.
+  async function resyncSpectate(roomId: string) {
+    const token = ++spectateRequest;
+    const res = await joinSpectate(roomId);
+    const current = get().spectate;
+    if (token !== spectateRequest || !current || current.roomId !== roomId) return;
+    if (!res) return; // no answer; the next frame or reconnect tries again
+    if (!res.ok) {
+      set({ spectate: { ...current, ended: current.over ? null : res.error || 'This game is no longer available' } });
+      return;
+    }
+    set({ spectate: spectateFrom(res, current) });
+  }
+
+  function applySpectateFrames(payload: SpectatePayload) {
+    const current = get().spectate;
+    if (!current || payload.roomId !== current.roomId) return;
+    if (payload.from > current.frames.length) {
+      void resyncSpectate(current.roomId);
+      return;
+    }
+    const frames = [...current.frames.slice(0, payload.from), ...payload.frames];
+    set({
+      spectate: {
+        ...current,
+        frames,
+        over: payload.over,
+        reveal: payload.reveal ?? current.reveal,
+        rematchInfo: payload.rematchInfo ?? current.rematchInfo,
+        anon: payload.anon ?? current.anon,
+      },
+    });
   }
 
   // Requests are not queued while offline: socket.io would replay them before
@@ -199,6 +326,9 @@ const useGameStore = create<GameStore>((set, get) => {
         reconnectAttempts: 0,
       });
       if (myAccount) void identify(myAccount.username, seatedIntent());
+      // A reconnected socket has left the spectators' channel: join again.
+      const { spectate } = get();
+      if (appPhase === 'LIVE' && spectate) void resyncSpectate(spectate.roomId);
     });
 
     socket.on('disconnect', (reason: string) => {
@@ -249,6 +379,7 @@ const useGameStore = create<GameStore>((set, get) => {
           ...(data.lastAction ? { lastActionResult: data.lastAction } : {}),
         });
         if (data.state.phase === 'GAME_OVER') {
+          forgetSeasons(); // the standings changed
           void get().refreshMyAccount();
         }
       },
@@ -256,6 +387,30 @@ const useGameStore = create<GameStore>((set, get) => {
 
     socket.on('action_error', ({ message }: { message: string }) => {
       if (message) showToast(message, 'error');
+    });
+
+    socket.on('notice', (data?: { message?: string; type?: Toast['type'] }) => {
+      if (data?.message) showToast(data.message, data.type || 'info');
+    });
+
+    socket.on('live_tables', (tables: LiveTable[]) => {
+      set({ liveTables: Array.isArray(tables) ? tables : [] });
+    });
+
+    socket.on('spectate_frames', (payload: SpectatePayload) => {
+      if (payload?.roomId) applySpectateFrames(payload);
+    });
+
+    socket.on('spectate_next', ({ roomId }: { roomId: string }) => {
+      const current = get().spectate;
+      if (current && roomId && roomId !== current.roomId) set({ spectate: { ...current, nextRoomId: roomId } });
+    });
+
+    socket.on('spectate_ended', ({ roomId, reason }: { roomId: string; reason?: string }) => {
+      const current = get().spectate;
+      if (current && current.roomId === roomId && !current.over) {
+        set({ spectate: { ...current, ended: reason || 'The game was closed' } });
+      }
     });
 
     socket.on('player_disconnected', ({ username }: { username: string }) => {
@@ -269,7 +424,9 @@ const useGameStore = create<GameStore>((set, get) => {
     socket.on('room_closed', (data?: { reason?: string }) => {
       showToast(data?.reason || 'Room closed', 'warn');
       set({ gameState: null, roomId: null });
-      get().enterLobby();
+      // Someone watching this game's replay finishes it; closing it then
+      // leads to the lobby (closeReplayViewer).
+      if (get().appPhase === 'GAME') get().enterLobby();
     });
   }
 
@@ -290,6 +447,20 @@ const useGameStore = create<GameStore>((set, get) => {
     });
   }
 
+  // Leaving a replay: back to where it was opened. A game that is gone in the
+  // meantime (someone closed the room) leads to the lobby instead.
+  function goBack(back: AppPhase) {
+    if (back === 'GAME' && !get().gameState) {
+      get().enterLobby();
+      return;
+    }
+    if (back === 'LIVE' && !get().spectate) {
+      set({ appPhase: 'LOGIN' });
+      return;
+    }
+    set({ appPhase: back });
+  }
+
   if (typeof window !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') probeConnection();
@@ -305,6 +476,9 @@ const useGameStore = create<GameStore>((set, get) => {
     roomId: null,
     playerIndex: -1,
     lobbyPlayers: [],
+    lobbyOptions: { rematch: false, anonymous: false },
+    lobbyStarting: false,
+    rematchPool: 0,
     gameState: null,
     lastActionResult: null,
     reconnectAttempts: 0,
@@ -315,6 +489,15 @@ const useGameStore = create<GameStore>((set, get) => {
     currentReplay: null,
     replayLoading: false,
     replayError: null,
+    replayReturn: 'REPLAY_BROWSER',
+    compare: null,
+    liveTables: [],
+    spectate: null,
+    spectateLoading: false,
+    spectateError: null,
+    profile: null,
+    openProfile: (username, avatarSeed) => set({ profile: { username, avatarSeed } }),
+    closeProfile: () => set({ profile: null }),
 
     // One socket for the whole session; socket.io keeps reconnecting it with
     // backoff and the 'connect' handler logs back in each time.
@@ -419,6 +602,18 @@ const useGameStore = create<GameStore>((set, get) => {
       liveSocket()?.emit('toggle_ready');
     },
 
+    setTableOption: (key, value) => {
+      liveSocket()
+        ?.timeout(CONNECTION_CONFIG.ACK_TIMEOUT)
+        .emit('set_table_option', { key, value }, (err: Error | null, res: { error?: string }) => {
+          if (!err && res?.error) showToast(res.error, 'warn');
+        });
+    },
+
+    toggleAnon: () => {
+      liveSocket()?.emit('toggle_anon');
+    },
+
     sendAction: (action: Record<string, unknown>, onComplete?: (success: boolean) => void) => {
       const { roomId } = get();
       const socket = liveSocket();
@@ -481,10 +676,11 @@ const useGameStore = create<GameStore>((set, get) => {
       }
     },
 
-    openReplay: async (id: string) => {
+    openReplay: async (id: string, returnTo: AppPhase = 'REPLAY_BROWSER') => {
       const token = ++replayRequest;
       set({
         appPhase: 'REPLAY_VIEWER',
+        replayReturn: returnTo,
         currentReplay: null,
         replayLoading: true,
         replayError: null,
@@ -504,16 +700,75 @@ const useGameStore = create<GameStore>((set, get) => {
 
     closeReplayViewer: () => {
       replayRequest++;
-      set({
-        appPhase: 'REPLAY_BROWSER',
-        currentReplay: null,
-        replayLoading: false,
-        replayError: null,
-      });
+      const back = get().replayReturn;
+      set({ currentReplay: null, replayLoading: false, replayError: null });
+      goBack(back);
     },
 
     closeReplayBrowser: () => {
       set({ appPhase: 'LOGIN' });
+    },
+
+    openCompare: async (currentId, originalId, returnTo: AppPhase = 'REPLAY_BROWSER') => {
+      const token = ++compareRequest;
+      set({
+        appPhase: 'COMPARE',
+        replayReturn: returnTo,
+        compare: { ids: [currentId, originalId], replays: [null, null], errors: [null, null] },
+      });
+      const load = async (side: 0 | 1, id: string) => {
+        try {
+          const replay = await fetchReplay(id);
+          const c = get().compare;
+          if (token !== compareRequest || !c) return;
+          const replays = [...c.replays] as CompareState['replays'];
+          replays[side] = replay;
+          set({ compare: { ...c, replays } });
+        } catch (err) {
+          const c = get().compare;
+          if (token !== compareRequest || !c) return;
+          const errors = [...c.errors] as CompareState['errors'];
+          errors[side] = err instanceof Error ? err.message : 'Failed to load this replay';
+          set({ compare: { ...c, errors } });
+        }
+      };
+      await Promise.all([load(0, currentId), load(1, originalId)]);
+    },
+
+    closeCompare: () => {
+      compareRequest++;
+      const back = get().replayReturn;
+      set({ compare: null });
+      goBack(back);
+    },
+
+    openLive: async (roomId?: string) => {
+      const token = ++spectateRequest;
+      set({ appPhase: 'LIVE', spectateLoading: true, spectateError: null });
+      if (!get().socket?.connected) {
+        try {
+          await get().connectToServer();
+        } catch {
+          // reported below
+        }
+      }
+      const res = await joinSpectate(roomId);
+      if (token !== spectateRequest || get().appPhase !== 'LIVE') return;
+      if (!res || !res.ok) {
+        set({
+          spectateLoading: false,
+          spectateError: res?.error || 'Could not reach the server. Try again in a moment.',
+        });
+        return;
+      }
+      set({ spectate: spectateFrom(res, null), spectateLoading: false });
+    },
+
+    leaveLive: () => {
+      spectateRequest++;
+      const { socket } = get();
+      if (socket?.connected) socket.emit('spectate_leave');
+      set({ appPhase: 'LOGIN', spectate: null, spectateLoading: false, spectateError: null });
     },
   };
 });

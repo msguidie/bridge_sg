@@ -1,167 +1,135 @@
 // ═══════════════════════════════════════════════════════════
-// Account persistence. The local JSON file is only a cache: Render's free
-// tier wipes the disk on every redeploy, restart and spin-down. When replay
-// archiving is configured (REPLAY_GITHUB_*), accounts are also kept in
-// <REPLAY_GITHUB_DIR>/accounts.json in that repo and merged on every sync.
+// Accounts: just a name and an avatar, kept in <dir>/players.json of the data
+// store. Scores are not stored here; they are computed from the season
+// indexes (seasons.js), so an account can never disagree with the games.
+//
+// The stored file is the source of truth. It is read again before every
+// change and whenever the account list is older than REFRESH_MS, so an
+// account deleted by hand on GitHub stays deleted.
 // ═══════════════════════════════════════════════════════════
 
-const fs = require('fs');
-const path = require('path');
-const replayGithub = require('./replayGithub');
+const storage = require('./storage');
 
-const DATA_FILE = path.join(__dirname, 'data', 'accounts.json');
-const ATTEMPTS = 3;
+const PLAYERS_FILE = 'players.json';
+const REFRESH_MS = 30 * 1000;
+const NAME_MAX = 16;
 
-// Null prototype so names like "constructor" never resolve to Object.prototype.
-const accounts = Object.create(null);
-
-let syncing = false;
-let dirty = false;
+const players = new Map(); // username -> { username, avatarSeed, createdAt }
+let loadedAt = 0;
+let refreshing = null;
 
 function log(message) {
   console.log(`[accounts] ${message}`);
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function remotePath(client) {
-  return `${client.dir}/accounts.json`;
+function filePath() {
+  return storage.get().path(PLAYERS_FILE);
 }
 
 function isAccount(value) {
-  return !!value && typeof value === 'object' && typeof value.username === 'string';
+  return !!value && typeof value === 'object' && typeof value.username === 'string' && value.username.length > 0;
 }
 
-// Accepts the local file ({ name: account }) or the GitHub copy ({ v, accounts: [] }).
-function toMap(json) {
-  const list = Array.isArray(json?.accounts)
-    ? json.accounts
-    : json && typeof json === 'object'
-      ? Object.values(json)
-      : [];
-  const map = Object.create(null);
-  for (const acct of list) {
-    if (isAccount(acct)) map[acct.username] = acct;
-  }
-  return map;
+function normalize(acct) {
+  return {
+    username: acct.username,
+    avatarSeed: Number.isInteger(acct.avatarSeed) ? acct.avatarSeed : 1,
+    createdAt: Number(acct.createdAt) || null,
+  };
 }
 
-// Union of both sides; per name the copy with more games played wins, ties go to `preferred`.
-function mergeAccounts(base, preferred) {
-  const merged = Object.create(null);
-  for (const acct of Object.values(base || {})) {
-    if (isAccount(acct)) merged[acct.username] = acct;
-  }
-  for (const acct of Object.values(preferred || {})) {
-    if (!isAccount(acct)) continue;
-    const other = merged[acct.username];
-    if (!other || (acct.gamesPlayed || 0) >= (other.gamesPlayed || 0)) merged[acct.username] = acct;
-  }
-  return merged;
+function toList(json) {
+  return Array.isArray(json && json.players) ? json.players.filter(isAccount).map(normalize) : [];
 }
 
-function replaceAll(map) {
-  for (const [name, acct] of Object.entries(map)) accounts[name] = acct;
+function replaceAll(list) {
+  players.clear();
+  for (const acct of list) players.set(acct.username, acct);
+  loadedAt = Date.now();
 }
 
-function writeLocal() {
-  try {
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(accounts, null, 2), 'utf-8');
-  } catch (err) {
-    log(`local save failed: ${err.message}`);
-  }
+async function load() {
+  const file = await storage.get().read(filePath());
+  replaceAll(toList(file && file.json));
+  log(`loaded ${players.size} accounts`);
 }
 
-function loadLocal() {
-  try {
-    if (fs.existsSync(DATA_FILE)) replaceAll(toMap(JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'))));
-  } catch (err) {
-    log(`local load failed: ${err.message}`);
+// Never throws: on a failed read the current list stays.
+async function refreshIfStale() {
+  if (Date.now() - loadedAt < REFRESH_MS) return;
+  if (!refreshing) {
+    refreshing = load()
+      .catch(err => log(`refresh failed: ${err.message || err}`))
+      .finally(() => {
+        refreshing = null;
+      });
   }
+  await refreshing;
 }
 
-// Resolves once the GitHub copy has been merged in (or could not be read);
-// never rejects. Request handlers await it so nobody logs in against an empty list.
-const ready = (async () => {
-  loadLocal();
-  const client = replayGithub.getClient();
-  if (!client.enabled) return;
-  for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-    try {
-      const file = await client.getFile(remotePath(client));
-      if (file) {
-        replaceAll(mergeAccounts(toMap(file.json), accounts));
-        writeLocal();
-      }
-      log(`loaded ${Object.keys(accounts).length} accounts (${file ? 'from GitHub' : 'no GitHub copy yet'})`);
-      return;
-    } catch (err) {
-      log(`GitHub load attempt ${attempt}/${ATTEMPTS} failed: ${err.message}`);
-      if (attempt < ATTEMPTS) await sleep(500 * attempt);
-    }
-  }
-  log('continuing with local accounts; the next save merges with GitHub');
-})();
+function get(username) {
+  return typeof username === 'string' ? players.get(username) || null : null;
+}
 
-async function pushToGithub() {
-  const client = replayGithub.getClient();
-  for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-    try {
-      let next = null;
-      const res = await client.updateJson(
-        remotePath(client),
+function list() {
+  return [...players.values()];
+}
+
+// Returns an error message, or null when the name can be used.
+function validateName(raw) {
+  if (typeof raw !== 'string') return 'Username is required';
+  const name = raw.trim();
+  if (!name) return 'Username is required';
+  if (name.length > NAME_MAX) return `Username must be at most ${NAME_MAX} characters`;
+  if (/^p\s*\d+$/i.test(name)) return 'P1, P2… are reserved for anonymous games';
+  return null;
+}
+
+function sameName(a, b) {
+  return a.toLocaleLowerCase() === b.toLocaleLowerCase();
+}
+
+// Resolves the new account, or null if the name is taken (any letter case).
+// Rejects when the store could not be written after a few tries.
+async function create(rawName) {
+  const name = String(rawName).trim();
+  const acct = { username: name, avatarSeed: Math.floor(Math.random() * 100000), createdAt: Date.now() };
+  let taken = false;
+  const store = storage.get();
+  const res = await store.enqueue(
+    `account ${name}`,
+    () =>
+      store.updateJson(
+        filePath(),
         current => {
-          next = mergeAccounts(toMap(current), accounts);
-          const list = Object.values(next).sort((a, b) => a.username.localeCompare(b.username));
-          return { v: 1, accounts: list };
+          const existing = toList(current);
+          if (existing.some(p => sameName(p.username, name))) {
+            taken = true;
+            return null;
+          }
+          return { v: 2, players: [...existing, acct].sort((a, b) => a.createdAt - b.createdAt) };
         },
-        'accounts: sync',
-      );
-      if (res && res.ok) {
-        // Pick up accounts only GitHub knew about without losing changes made meanwhile.
-        replaceAll(mergeAccounts(next, accounts));
-        return;
-      }
-      log(`GitHub sync attempt ${attempt}/${ATTEMPTS} not saved${res && res.conflict ? ' (conflict)' : ''}`);
-    } catch (err) {
-      log(`GitHub sync attempt ${attempt}/${ATTEMPTS} failed: ${err.message}`);
-    }
-    if (attempt < ATTEMPTS) await sleep(500 * attempt);
-  }
-  log('GitHub sync gave up; the next change retries');
+        `players: add ${name}`,
+      ),
+    { attempts: 3 },
+  );
+  replaceAll(toList(res && res.json));
+  return taken ? null : acct;
 }
 
-// Coalesces bursts of changes into one write at a time.
-function scheduleSync() {
-  if (!replayGithub.getClient().enabled) return;
-  dirty = true;
-  if (syncing) return;
-  syncing = true;
-  (async () => {
-    try {
-      await ready;
-      while (dirty) {
-        dirty = false;
-        await pushToGithub();
-      }
-    } finally {
-      syncing = false;
-    }
-  })();
-}
-
-function save() {
-  writeLocal();
-  scheduleSync();
+function reset() {
+  players.clear();
+  loadedAt = 0;
+  refreshing = null;
 }
 
 module.exports = {
-  accounts,
-  ready,
-  save,
-  mergeAccounts,
-  toMap,
+  load,
+  refreshIfStale,
+  get,
+  list,
+  create,
+  validateName,
+  reset,
+  PLAYERS_FILE,
 };

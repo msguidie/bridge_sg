@@ -1,55 +1,31 @@
 // ═══════════════════════════════════════════════════════════
-// Replay storage — in-memory ring of the most recent finished games,
-// optional GitHub archive, and reconstruction cache.
-// Mirrored from 08162026-main/server/replayStore.js
+// Finished games. Layout in the data store (see storage.js):
+//
+//   <dir>/<season>/<game id>.json   the full record (replays, rematches)
+//   <dir>/<season>/index.json       one line per game: who, roles, result,
+//                                   each seat's +/- (standings come from here)
+//
+// <season> is "preseason", "s1", "s2"… for the season the game started in.
+// A finished game is in memory at once (standings, replay list) and written
+// in the background: the game file first, then its index line, through the
+// single write queue.
 // ═══════════════════════════════════════════════════════════
 
+const storage = require('./storage');
+const seasons = require('./seasons');
 const replayEngine = require('./replayEngine');
-const replayGithub = require('./replayGithub');
 
-const MEMORY_LIMIT = 100;
+const RECORD_CACHE_LIMIT = 200;
 const FRAMES_CACHE_LIMIT = 20;
-const REMOTE_CACHE_LIMIT = 20;
-const INDEX_REFRESH_MS = 60 * 1000;
-const GITHUB_ATTEMPTS = 3;
-const GITHUB_BACKOFF_MS = 400;
+const REMATCH_EXCLUDE_RECENT = 20;
 
-const memoryReplays = new Map();
-const memoryIndex = new Map();
-const framesCache = new Map();
-const remoteCache = new Map();
-
-let githubIndex = null;
-let githubIndexFetchedAt = 0;
-let githubIndexPromise = null;
-let writeQueue = Promise.resolve();
+const indexes = new Map(); // season key -> entries, newest first
+const unsaved = new Map(); // season key -> Set of game ids not yet in the stored index
+const records = new Map(); // LRU: game id -> full record
+const framesCache = new Map(); // LRU: game id -> { meta, frames }
 
 function log(message) {
   console.log(`[replay] ${message}`);
-}
-
-function logError(message, err) {
-  console.error(`[replay] ${message}${err ? `: ${err.message || err}` : ''}`);
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function withRetry(label, fn, attempts = GITHUB_ATTEMPTS) {
-  let delay = GITHUB_BACKOFF_MS;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      return { ok: true, value: await fn() };
-    } catch (err) {
-      logError(`${label} attempt ${attempt}/${attempts} failed`, err);
-      if (attempt < attempts) {
-        await sleep(delay);
-        delay *= 2;
-      }
-    }
-  }
-  return { ok: false, value: null };
 }
 
 function lruGet(cache, key) {
@@ -63,15 +39,7 @@ function lruGet(cache, key) {
 function lruSet(cache, key, value, limit) {
   if (cache.has(key)) cache.delete(key);
   cache.set(key, value);
-  while (cache.size > limit) {
-    const oldest = cache.keys().next();
-    if (oldest.done) break;
-    cache.delete(oldest.value);
-  }
-}
-
-function two(value) {
-  return String(value).padStart(2, '0');
+  while (cache.size > limit) cache.delete(cache.keys().next().value);
 }
 
 const REPLAY_ID_RE = /^game-\d+-[a-z0-9]{1,12}$/;
@@ -80,228 +48,236 @@ function isValidReplayId(id) {
   return typeof id === 'string' && REPLAY_ID_RE.test(id);
 }
 
-function gameFilePath(dir, id, timestamp) {
-  if (!isValidReplayId(id)) throw new Error(`invalid replay id: ${JSON.stringify(id)}`);
-  const date = new Date(Number(timestamp) || 0);
-  return `${dir}/${date.getUTCFullYear()}/${two(date.getUTCMonth() + 1)}/${id}.json`;
-}
-
-function indexFilePath(dir) {
-  return `${dir}/index.json`;
-}
-
 function timestampFromId(id) {
   const match = /^game-(\d+)-/.exec(String(id || ''));
   return match ? Number(match[1]) : null;
 }
 
+function seasonKeyOf(id) {
+  const t = timestampFromId(id);
+  return t ? seasons.seasonForTime(t).key : null;
+}
+
+function indexPath(key) {
+  return storage.get().path(`${key}/index.json`);
+}
+
+function gamePath(key, id) {
+  if (!isValidReplayId(id)) throw new Error(`invalid replay id: ${JSON.stringify(id)}`);
+  return storage.get().path(`${key}/${id}.json`);
+}
+
 function indexEntryFor(json) {
-  return {
+  const result = json.result || {};
+  const entry = {
     id: json.id,
     t: json.t ?? null,
     e: json.e ?? null,
     players: (json.players || []).map(p => p.u),
-    roles: json.result?.roles ?? null,
-    contract: json.result?.contract ?? null,
-    calledCard: json.result?.calledCard ?? null,
-    winnerSide: json.result?.winnerSide ?? null,
-    winners: json.result?.winners ?? [],
-    lordTricks: json.result?.lordTricks ?? 0,
-    rebelTricks: json.result?.rebelTricks ?? 0,
+    roles: result.roles ?? null,
+    contract: result.contract ?? null,
+    calledCard: result.calledCard ?? null,
+    winnerSide: result.winnerSide ?? null,
+    reason: result.reason ?? null,
+    winners: result.winners ?? [],
+    deltas: result.ratingChanges ?? null,
+    lordTricks: result.lordTricks ?? 0,
+    rebelTricks: result.rebelTricks ?? 0,
     turns: Array.isArray(json.actions) ? json.actions.length : 0,
+    mult: json.mult === 2 ? 2 : 1,
   };
+  if (json.rematchOf) entry.rematchOf = json.rematchOf;
+  if (Array.isArray(json.anon) && json.anon.some(Boolean)) entry.anon = json.anon;
+  return entry;
 }
 
-function sortNewestFirst(entries) {
-  return entries.sort((a, b) => {
-    const at = Number(a.t) || 0;
-    const bt = Number(b.t) || 0;
-    if (bt !== at) return bt - at;
-    const ae = Number(a.e) || 0;
-    const be = Number(b.e) || 0;
-    if (be !== ae) return be - ae;
-    return String(a.id).localeCompare(String(b.id));
-  });
+function newestFirst(a, b) {
+  return (Number(b.t) || 0) - (Number(a.t) || 0) || String(b.id).localeCompare(String(a.id));
 }
 
-function githubEnabled() {
-  return replayGithub.getClient().enabled;
+function cleanEntries(list) {
+  return (Array.isArray(list) ? list : []).filter(e => e && isValidReplayId(e.id) && Array.isArray(e.players));
 }
 
-async function readGithubIndex(force = false) {
-  const client = replayGithub.getClient();
-  if (!client.enabled) {
-    githubIndex = null;
-    return null;
+function unsavedSet(key) {
+  let set = unsaved.get(key);
+  if (!set) {
+    set = new Set();
+    unsaved.set(key, set);
   }
-  const now = Date.now();
-  if (!force && githubIndex && now - githubIndexFetchedAt < INDEX_REFRESH_MS) return githubIndex;
-  if (githubIndexPromise) return githubIndexPromise;
-
-  githubIndexPromise = (async () => {
-    const read = await withRetry('read index.json', () => client.getFile(indexFilePath(client.dir)));
-    if (!read.ok) return githubIndex;
-    const games = Array.isArray(read.value?.json?.games) ? read.value.json.games : [];
-    githubIndex = games;
-    githubIndexFetchedAt = Date.now();
-    return githubIndex;
-  })();
-
-  try {
-    return await githubIndexPromise;
-  } finally {
-    githubIndexPromise = null;
-  }
+  return set;
 }
 
-async function pushGameToGithub(json) {
-  const client = replayGithub.getClient();
-  if (!client.enabled) return;
+// The stored index wins (hand edits on GitHub stick), plus games that are
+// still waiting in the write queue.
+function adoptStoredIndex(key, storedGames) {
+  const pending = unsavedSet(key);
+  const stored = cleanEntries(storedGames);
+  const storedIds = new Set(stored.map(e => e.id));
+  const waiting = (indexes.get(key) || []).filter(e => pending.has(e.id) && !storedIds.has(e.id));
+  indexes.set(key, [...waiting, ...stored].sort(newestFirst));
+}
 
-  const path = gameFilePath(client.dir, json.id, json.t);
-  const put = await withRetry(
-    `write ${path}`,
-    () => client.putFile(path, json, `replay: ${json.id}`),
-  );
-  if (put.ok && put.value && put.value.ok === false && put.value.conflict) {
-    log(`${path} already exists, keeping the stored copy`);
-  } else if (put.ok) {
-    log(`stored ${path}`);
-  }
+async function loadSeason(key) {
+  const file = await storage.get().read(indexPath(key));
+  adoptStoredIndex(key, file && file.json && file.json.games);
+}
 
-  const entry = indexEntryFor(json);
-  const indexPath = indexFilePath(client.dir);
-  const update = await withRetry(
-    `update ${indexPath}`,
-    () =>
-      client.updateJson(
-        indexPath,
+// Reads every season's index up to the current one. Throws if one cannot be read.
+async function load(now = Date.now()) {
+  const last = seasons.seasonNumberAt(now);
+  const keys = [];
+  for (let n = 0; n <= last; n++) keys.push(seasons.seasonKey(n));
+  await Promise.all(keys.map(loadSeason));
+  log(`loaded ${keys.length} season index(es), ${allEntries().length} games`);
+}
+
+function writeGame(key, record, entry) {
+  const store = storage.get();
+  return store.enqueue(
+    `game ${record.id}`,
+    async () => {
+      await store.createFile(gamePath(key, record.id), record, `game: ${record.id}`);
+      const res = await store.updateJson(
+        indexPath(key),
         current => {
-          const games = Array.isArray(current?.games) ? current.games : [];
-          const without = games.filter(game => game && game.id !== entry.id);
-          return { v: 1, games: [entry, ...without] };
+          const games = cleanEntries(current && current.games).filter(g => g.id !== entry.id);
+          return { v: 2, season: key, games: [entry, ...games].sort(newestFirst) };
         },
-        `replay index: ${json.id}`,
-        { attempts: 3, backoffMs: GITHUB_BACKOFF_MS },
-      ),
+        `index: ${record.id}`,
+      );
+      unsavedSet(key).delete(record.id);
+      if (res && res.json) adoptStoredIndex(key, res.json.games);
+      log(`stored ${key}/${record.id}`);
+    },
+    { park: true },
   );
-  if (!update.ok || !update.value?.ok) {
-    logError(`could not update ${indexPath} for ${json.id}`);
-  }
-
-  githubIndexFetchedAt = 0;
 }
 
-function enqueueGithubWrite(json) {
-  writeQueue = writeQueue
-    .then(() => pushGameToGithub(json))
-    .catch(err => logError(`GitHub archive failed for ${json.id}`, err));
-  return writeQueue;
+function add(record) {
+  if (!record || !isValidReplayId(record.id)) return null;
+  const key = seasons.seasonForTime(Number(record.t) || Date.now()).key;
+  const entry = indexEntryFor(record);
+  unsavedSet(key).add(record.id);
+  const list = (indexes.get(key) || []).filter(e => e.id !== record.id);
+  indexes.set(key, [entry, ...list].sort(newestFirst));
+  lruSet(records, record.id, record, RECORD_CACHE_LIMIT);
+  framesCache.delete(record.id);
+  log(`recorded ${record.id} (${record.actions.length} actions) in ${key}`);
+  writeGame(key, record, entry).catch(err => log(`could not store ${record.id} yet: ${err.message || err}`));
+  return entry;
 }
 
-function add(json) {
-  if (!json || !json.id) return null;
-  lruSet(memoryReplays, json.id, json, MEMORY_LIMIT);
-  lruSet(memoryIndex, json.id, indexEntryFor(json), MEMORY_LIMIT);
-  framesCache.delete(json.id);
-  remoteCache.delete(json.id);
-  log(`recorded ${json.id} (${json.actions.length} actions)`);
-  if (githubEnabled()) enqueueGithubWrite(json);
-  return json;
+function entries(key) {
+  return indexes.get(key) || [];
+}
+
+function allEntries() {
+  return [...indexes.values()].flat().sort(newestFirst);
+}
+
+function findEntry(id) {
+  const key = seasonKeyOf(id);
+  const inSeason = key ? entries(key).find(e => e.id === id) : null;
+  return inSeason || allEntries().find(e => e.id === id) || null;
 }
 
 async function listGames(options = {}) {
   const limit = Math.min(Math.max(Number(options.limit) || 50, 1), 200);
   const offset = Math.max(Number(options.offset) || 0, 0);
-
-  let remote = null;
-  if (githubEnabled()) remote = await readGithubIndex();
-
-  const merged = new Map();
-  if (Array.isArray(remote)) {
-    for (const entry of remote) {
-      if (entry && entry.id) merged.set(entry.id, entry);
-    }
-  }
-  for (const entry of memoryIndex.values()) merged.set(entry.id, entry);
-
-  const games = sortNewestFirst([...merged.values()]);
-  return {
-    games: games.slice(offset, offset + limit),
-    total: games.length,
-    source: Array.isArray(remote) ? 'github' : 'memory',
-  };
+  const games = allEntries();
+  return { games: games.slice(offset, offset + limit), total: games.length, source: storage.get().backend.kind };
 }
 
 async function getReplay(id) {
   if (!isValidReplayId(id)) return null;
-  const local = memoryReplays.get(id);
-  if (local) return local;
-
-  const cached = lruGet(remoteCache, id);
+  const cached = lruGet(records, id);
   if (cached) return cached;
-
-  const client = replayGithub.getClient();
-  if (!client.enabled) return null;
-
-  let timestamp = timestampFromId(id);
-  if (!timestamp) {
-    const remote = await readGithubIndex();
-    timestamp = (remote || []).find(entry => entry && entry.id === id)?.t || null;
-  }
-  if (!timestamp) return null;
-
-  const path = gameFilePath(client.dir, id, timestamp);
-  const read = await withRetry(`read ${path}`, () => client.getFile(path));
-  if (!read.ok || !read.value?.json) return null;
-  lruSet(remoteCache, id, read.value.json, REMOTE_CACHE_LIMIT);
-  return read.value.json;
+  const key = seasonKeyOf(id);
+  if (!key) return null;
+  const file = await storage.get().read(gamePath(key, id));
+  if (!file || !file.json) return null;
+  lruSet(records, id, file.json, RECORD_CACHE_LIMIT);
+  return file.json;
 }
 
 async function getFrames(id) {
   if (!isValidReplayId(id)) return null;
   const cached = lruGet(framesCache, id);
   if (cached) return cached;
-
   const json = await getReplay(id);
   if (!json) return null;
-
   const reconstructed = replayEngine.reconstruct(json);
   lruSet(framesCache, id, reconstructed, FRAMES_CACHE_LIMIT);
   return reconstructed;
 }
 
-function status() {
-  return { github: githubEnabled(), memory: memoryReplays.size };
+// ── Historical rematch pool ──
+// Every original deal (rematches only repeat one) is equally likely, except
+// the deals of the 20 most recent games, which people may still remember.
+function rematchPool() {
+  const all = allEntries();
+  const recent = new Set(all.slice(0, REMATCH_EXCLUDE_RECENT).map(e => e.rematchOf || e.id));
+  return all.filter(e => !e.rematchOf && !recent.has(e.id));
 }
 
-function flush() {
-  return writeQueue.catch(() => {});
+function rematchPoolSize() {
+  return rematchPool().length;
+}
+
+// Resolves { entry, record } for a random deal, or null when there is none.
+// Skips games whose file cannot be read.
+async function pickRematchSource(random = Math.random) {
+  const pool = rematchPool();
+  for (let tries = 0; tries < 3 && pool.length > 0; tries++) {
+    const [entry] = pool.splice(Math.floor(random() * pool.length), 1);
+    try {
+      const record = await getReplay(entry.id);
+      if (record && record.setup && Array.isArray(record.setup.hands) && record.setup.hands.length === 4) {
+        return { entry, record };
+      }
+      log(`rematch source ${entry.id} has no usable deal`);
+    } catch (err) {
+      log(`rematch source ${entry.id} could not be read: ${err.message || err}`);
+    }
+  }
+  return null;
+}
+
+function status() {
+  return { ...storage.get().status(), games: allEntries().length };
+}
+
+function flush(timeoutMs) {
+  return storage.get().flush(timeoutMs);
 }
 
 function reset() {
-  memoryReplays.clear();
-  memoryIndex.clear();
+  indexes.clear();
+  unsaved.clear();
+  records.clear();
   framesCache.clear();
-  remoteCache.clear();
-  githubIndex = null;
-  githubIndexFetchedAt = 0;
-  writeQueue = Promise.resolve();
 }
 
 module.exports = {
+  load,
+  loadSeason,
   add,
+  entries,
+  allEntries,
+  findEntry,
   listGames,
   getReplay,
   getFrames,
+  rematchPool,
+  rematchPoolSize,
+  pickRematchSource,
   status,
   flush,
   reset,
   indexEntryFor,
-  gameFilePath,
-  indexFilePath,
   timestampFromId,
+  seasonKeyOf,
   isValidReplayId,
-  MEMORY_LIMIT,
-  FRAMES_CACHE_LIMIT,
+  REMATCH_EXCLUDE_RECENT,
 };

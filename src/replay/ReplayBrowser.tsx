@@ -138,6 +138,7 @@ function ReplayRow({ game, onOpen }: { game: ReplayIndexEntry; onOpen: () => voi
           <span className="text-amber-300 font-semibold text-[11px]">
             · {game.winnerSide === 'LORD_WIN' ? '主忠胜' : '反贼胜'}
           </span>
+          {game.rematchOf && <span className="text-[10px] font-bold text-amber-200 border border-amber-400/40 rounded px-1">历史牌局 ×2</span>}
         </div>
       </div>
 
@@ -154,7 +155,10 @@ function ReplayRow({ game, onOpen }: { game: ReplayIndexEntry; onOpen: () => voi
                   : 'bg-[#062118]/70 border-amber-400/10 text-emerald-100/75'
               }`}
             >
-              <span>{won ? '★ ' : ''}{name}</span>
+              <span>
+                {won ? '★ ' : ''}
+                {game.anon?.[seat] ? `${game.anon[seat]}（${name}）` : name}
+              </span>
               {role && <span className="text-[10px] opacity-80">[{role}]</span>}
             </span>
           );

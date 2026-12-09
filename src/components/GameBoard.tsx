@@ -12,11 +12,13 @@ import {
   seatCalls,
   standingBidIndex,
   useTableMetrics,
+  RematchBadge,
 } from './Table';
 import type { SeatInfo, TableMetrics } from './Table';
 import type {
   GameState,
   PlayerView,
+  RematchInfo,
   Strain,
   Suit,
 } from '../types';
@@ -47,11 +49,14 @@ export default function GameBoard() {
   const {
     gameState,
     playerIndex,
+    roomId,
     sendAction,
     returnToLobby,
     quitRoom,
     resign,
     addToast,
+    openReplay,
+    openCompare,
   } = useGameStore();
   const metrics = useTableMetrics();
 
@@ -436,7 +441,12 @@ export default function GameBoard() {
   return (
     <TableLayout
       metrics={metrics}
-      topLeft={<ContractBadge contract={gameState.contract} />}
+      topLeft={
+        <div className="flex items-center gap-1.5 min-w-0">
+          <ContractBadge contract={gameState.contract} />
+          {gameState.rematch && <RematchBadge />}
+        </div>
+      }
       topRight={controls}
       top={<Seat info={topInfo} side="top" metrics={metrics} />}
       left={<Seat info={seatInfo(leftIdx)} side="left" metrics={metrics} />}
@@ -478,7 +488,7 @@ export default function GameBoard() {
         {showResignConfirm && (
           <ConfirmModal
             title="Resign Game?"
-            message="Resigning forfeits the game for your side (-1 point)."
+            message={`Resigning forfeits the game for your side (-${gameState.mult ?? 1} point${(gameState.mult ?? 1) > 1 ? 's' : ''}).`}
             confirmLabel="Resign"
             confirmColor="bg-rose-600"
             onConfirm={() => {
@@ -493,7 +503,17 @@ export default function GameBoard() {
       {/* ── Game Over & Identity Reveal Modal ── */}
       <AnimatePresence>
         {gameState.phase === 'GAME_OVER' && gameState.gameResult && (
-          <GameOverModal gameState={gameState} onReturn={returnToLobby} />
+          <GameOverModal
+            gameState={gameState}
+            onReturn={returnToLobby}
+            onReplay={roomId ? () => void openReplay(roomId, 'GAME') : undefined}
+            onOriginal={gameState.rematchInfo ? () => void openReplay(gameState.rematchInfo!.id, 'GAME') : undefined}
+            onCompare={
+              roomId && gameState.rematchInfo
+                ? () => void openCompare(roomId, gameState.rematchInfo!.id, 'GAME')
+                : undefined
+            }
+          />
         )}
       </AnimatePresence>
     </TableLayout>
@@ -793,12 +813,74 @@ function CallPartnerCenterPanel({
 // Game Over & Identity Reveal Modal (+1 / -1 scoring)
 // ═══════════════════════════════════════════════════════════
 
+const ROLE_SHORT = { LORD: '主公', LOYALIST: '忠臣', REBEL: '反贼' } as const;
+
+function formatWhen(ms: number) {
+  return new Date(ms).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Singapore',
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+// The original game of a historical rematch, seat by seat (each seat held the same hand).
+export function RematchReveal({ info, players }: { info: RematchInfo; players: { username: string }[] }) {
+  const contract = info.contract;
+  return (
+    <div className="rounded-xl bg-[#051a13]/70 border border-amber-400/25 px-3 py-2 space-y-1.5 text-xs">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <span className="font-bold text-amber-200">原局 · {formatWhen(info.t)}</span>
+        <span className="text-emerald-200/80 font-mono-num">
+          {contract ? (
+            <>
+              定约 {contract.level}
+              <span className={isRedSuit(contract.strain) ? 'text-rose-400' : ''}>{STRAIN_SYMBOLS[contract.strain]}</span> ·{' '}
+            </>
+          ) : null}
+          {info.winnerSide === 'LORD_WIN' ? '主忠胜' : info.winnerSide === 'REBEL_WIN' ? '反贼胜' : '未完'}
+          {contract ? ` · 主忠 ${info.lordTricks}/${contract.lordTarget} 墩` : ''}
+        </span>
+      </div>
+      <div className="space-y-0.5">
+        {players.map((p, seat) => {
+          const role = info.roles?.[seat];
+          const delta = info.deltas?.[seat];
+          const label = info.anon?.[seat];
+          return (
+            <div key={seat} className="flex items-center justify-between gap-2">
+              <span className="text-emerald-100/80 truncate">{p.username} 这手牌，原局是</span>
+              <span className="flex items-center gap-1.5 flex-shrink-0">
+                {role && <span className="text-[10px] font-bold text-amber-300">[{ROLE_SHORT[role]}]</span>}
+                <strong className="text-amber-50">{label ? `${label}（${info.players[seat]}）` : info.players[seat]}</strong>
+                {typeof delta === 'number' && (
+                  <span className={`font-mono-num font-bold ${delta > 0 ? 'text-amber-300' : 'text-rose-400'}`}>
+                    {delta > 0 ? `+${delta}` : delta}
+                  </span>
+                )}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function GameOverModal({
   gameState,
   onReturn,
+  onReplay,
+  onOriginal,
+  onCompare,
 }: {
   gameState: GameState;
   onReturn: () => void;
+  onReplay?: () => void;
+  onOriginal?: () => void;
+  onCompare?: () => void;
 }) {
   const result = gameState.gameResult!;
   const lordWon = result.winnerSide === 'LORD_WIN';
@@ -865,7 +947,13 @@ function GameOverModal({
                 <div className="flex items-center gap-2 min-w-0">
                   {rb && <span className={`text-xs font-bold ${rb.cls}`}>[{rb.label}]</span>}
                   <span className="text-sm font-medium text-amber-50 truncate">
-                    {p.username}
+                    {gameState.anon?.[idx] ? (
+                      <>
+                        <span className="text-emerald-200/80">{gameState.anon[idx]} =</span> {p.username}
+                      </>
+                    ) : (
+                      p.username
+                    )}
                   </span>
                 </div>
                 <div className="flex items-center gap-3 font-mono-num text-xs">
@@ -883,12 +971,44 @@ function GameOverModal({
           })}
         </div>
 
-        <button
-          onClick={onReturn}
-          className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-[#062118] rounded-xl font-semibold transition text-sm shadow-md cursor-pointer"
-        >
-          Return to Lobby
-        </button>
+        {gameState.rematchInfo && <RematchReveal info={gameState.rematchInfo} players={gameState.players} />}
+
+        {/* Stays at the bottom while the result scrolls on short screens */}
+        <div className="sticky -bottom-4 sm:-bottom-6 -mx-4 sm:-mx-6 -mb-4 sm:-mb-6 px-4 sm:px-6 pt-2 pb-4 sm:pb-6 bg-[#07241b] space-y-2">
+          <div className="flex gap-1.5">
+            {onReplay && (
+              <button
+                onClick={onReplay}
+                className="flex-1 py-2 bg-[#0b3527] hover:bg-[#124936] border border-amber-400/25 rounded-xl text-xs font-semibold text-amber-100 transition cursor-pointer"
+              >
+                回放本局
+              </button>
+            )}
+            {onOriginal && (
+              <button
+                onClick={onOriginal}
+                className="flex-1 py-2 bg-[#0b3527] hover:bg-[#124936] border border-amber-400/25 rounded-xl text-xs font-semibold text-amber-100 transition cursor-pointer"
+              >
+                回放原局
+              </button>
+            )}
+            {onCompare && (
+              <button
+                onClick={onCompare}
+                className="flex-1 py-2 bg-[#0b3527] hover:bg-[#124936] border border-amber-400/25 rounded-xl text-xs font-semibold text-amber-100 transition cursor-pointer"
+              >
+                对照看
+              </button>
+            )}
+          </div>
+
+          <button
+            onClick={onReturn}
+            className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-[#062118] rounded-xl font-semibold transition text-sm shadow-md cursor-pointer"
+          >
+            Return to Lobby
+          </button>
+        </div>
       </motion.div>
     </motion.div>
   );
