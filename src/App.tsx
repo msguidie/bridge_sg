@@ -6,6 +6,9 @@ import WaitingRoom from './components/WaitingRoom';
 import GameBoard from './components/GameBoard';
 import ReplayBrowser from './replay/ReplayBrowser';
 import ReplayViewer from './replay/ReplayViewer';
+import CompareView from './replay/CompareView';
+import LiveViewer from './live/LiveViewer';
+import ProfileModal from './seasons/ProfileModal';
 
 export default function App() {
   const { appPhase, connectionStatus, reconnectAttempts, toasts, removeToast } = useGameStore();
@@ -73,6 +76,9 @@ export default function App() {
       {appPhase === 'GAME' && <GameBoard />}
       {appPhase === 'REPLAY_BROWSER' && <ReplayBrowser />}
       {appPhase === 'REPLAY_VIEWER' && <ReplayViewer />}
+      {appPhase === 'COMPARE' && <CompareView />}
+      {appPhase === 'LIVE' && <LiveViewer />}
+      {appPhase !== 'GAME' && <ProfileModal />}
     </div>
   );
 }

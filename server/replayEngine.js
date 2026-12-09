@@ -75,6 +75,7 @@ function replayStateView(state) {
 // [actor, 'PLAY', cardId]      -> PLAY_CARD
 // [actor, 'X']                 -> RESIGN
 // [actor, 'T']                 -> TIMEOUT
+// [winner, 'W']                -> the finished trick is collected (format v2)
 function compactToProtocol(entry) {
   if (!Array.isArray(entry) || entry.length < 2) return null;
   const actor = entry[0];
@@ -94,6 +95,8 @@ function compactToProtocol(entry) {
       return { actor, kind: 'RESIGN' };
     case 'T':
       return { actor, kind: 'TIMEOUT' };
+    case 'W':
+      return { actor, kind: 'TRICK' };
     default:
       return null;
   }
@@ -139,6 +142,9 @@ function buildInitialState(json) {
 
 function reconstruct(replayJson) {
   const state = buildInitialState(replayJson);
+  // v1 records collect each trick right after its 4th card; v2 records say when.
+  const explicitTricks = Number(replayJson.v) >= 2;
+  const mult = replayJson.mult === 2 ? 2 : 1;
   const meta = {
     t: replayJson.t ?? null,
     e: replayJson.e ?? null,
@@ -148,6 +154,9 @@ function reconstruct(replayJson) {
       avatarSeed: p.a ?? 1,
     })),
     result: replayJson.result ? deepClone(replayJson.result) : null,
+    mult,
+    rematchOf: replayJson.rematchOf || null,
+    anon: Array.isArray(replayJson.anon) ? [...replayJson.anon] : null,
   };
 
   const frames = [
@@ -160,11 +169,35 @@ function reconstruct(replayJson) {
     },
   ];
 
+  function pushTrickFrame(compact) {
+    const winnerIdx = state.trickPendingResolve.winnerIndex;
+    const resolved = resolvePendingTrick(state);
+    frames.push({
+      i: frames.length,
+      actor: winnerIdx,
+      action: compact ? deepClone(compact) : [winnerIdx, 'TRICK_WIN'],
+      result: {
+        type: 'TRICK_RESOLVED',
+        actingPlayer: winnerIdx,
+        payload: { winnerIndex: winnerIdx, gameOver: resolved?.gameOver },
+      },
+      state: replayStateView(state),
+    });
+  }
+
   const actions = Array.isArray(replayJson.actions) ? replayJson.actions : [];
   actions.forEach((compact, actionIdx) => {
     const plan = compactToProtocol(compact);
     if (!plan) {
       throw new ReplayCorruptError(actionIdx, `Malformed action ${JSON.stringify(compact)}`);
+    }
+
+    if (plan.kind === 'TRICK') {
+      if (!state.trickPendingResolve) {
+        throw new ReplayCorruptError(actionIdx, 'Trick collected while none was waiting');
+      }
+      pushTrickFrame(compact);
+      return;
     }
 
     if (plan.kind === 'RESIGN' || plan.kind === 'TIMEOUT') {
@@ -197,24 +230,19 @@ function reconstruct(replayJson) {
       state: replayStateView(state),
     });
 
-    // If a trick just completed (4th card played), resolve the pending trick into the next frame
-    // unless that trick resolution immediately ended the game, in which case we update or append
-    if (stepRes.trickComplete && state.trickPendingResolve) {
-      const winnerIdx = state.trickPendingResolve.winnerIndex;
-      const resolved = resolvePendingTrick(state);
-      frames.push({
-        i: frames.length,
-        actor: winnerIdx,
-        action: [winnerIdx, 'TRICK_WIN'],
-        result: {
-          type: 'TRICK_RESOLVED',
-          actingPlayer: winnerIdx,
-          payload: { winnerIndex: winnerIdx, gameOver: resolved?.gameOver },
-        },
-        state: replayStateView(state),
-      });
+    // v1: the 4th card of a trick is followed by the trick being collected.
+    if (!explicitTricks && stepRes.trickComplete && state.trickPendingResolve) {
+      pushTrickFrame(null);
     }
   });
+
+  if (mult !== 1) {
+    // A historical rematch counts double; the rules engine scores +/-1.
+    for (const frame of frames) {
+      const gr = frame.state.gameResult;
+      if (gr && Array.isArray(gr.ratingChanges)) gr.ratingChanges = gr.ratingChanges.map(d => d * mult);
+    }
+  }
 
   return { meta, frames };
 }

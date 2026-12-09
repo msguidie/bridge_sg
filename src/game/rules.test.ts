@@ -12,6 +12,10 @@ const {
 } = require('../../server/gameLogic.js');
 const replayRecorder = require('../../server/replayRecorder.js');
 const replayStore = require('../../server/replayStore.js');
+const storage = require('../../server/storage.js');
+
+// Keep test games in memory instead of the local data folder.
+storage.configure({ memory: true });
 
 const mockPlayers = [
   { username: 'Alice', avatarSeed: 1 },
@@ -158,9 +162,10 @@ test('replay recorder and replayEngine reconstruct full game frames accurately',
     const playRes = processAction(state, actor, { type: 'PLAY_CARD', cardId: legalIds[0] });
     replayRecorder.onActionResult(room, playRes.result);
   }
-  // Resign to end if not already ended
+  // Collect the trick (the server records when it does), then resign if the game goes on
   if (state.phase !== 'GAME_OVER') {
-    resolvePendingTrick(state);
+    const collected = resolvePendingTrick(state);
+    replayRecorder.onTrickResolved(room, collected.winnerIndex);
   }
   if (state.phase !== 'GAME_OVER') {
     replayRecorder.onResign(room, 0);

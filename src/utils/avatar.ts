@@ -14,7 +14,18 @@ const AVATAR_PALETTES = [
   { bg: '#f4efe6', fg: '#881337' },
 ];
 
+// Anonymous seats (seed -1) all get the same plain silhouette.
+function renderAnonymousSVG(size: number): string {
+  const r = size * 0.14;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 40 40">
+    <rect width="40" height="40" rx="${(r * 40) / size}" fill="#cbd5c0"/>
+    <circle cx="20" cy="15" r="7" fill="#5b6b5f"/>
+    <path d="M7 36c1.5-8 7-12 13-12s11.5 4 13 12z" fill="#5b6b5f"/>
+  </svg>`;
+}
+
 export function renderAvatarSVG(seed: number, size: number = 40): string {
+  if (seed < 0) return renderAnonymousSVG(size);
   const grid: boolean[][] = [];
   const rng = seededRandom(seed);
   const palette = AVATAR_PALETTES[Math.abs(seed) % AVATAR_PALETTES.length];

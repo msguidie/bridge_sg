@@ -2,7 +2,16 @@ import React, { useState, useEffect, useRef } from 'react';
 import useGameStore, { savedUsername } from '../store/gameStore';
 import { SERVER_URL, CONNECTION_CONFIG } from '../constants';
 import Avatar from './Avatar';
-import type { Account } from '../types';
+import Standings from '../seasons/Standings';
+import { useOverview } from '../seasons/seasonData';
+import { signed } from '../seasons/seasonApi';
+import type { Account, LiveTable } from '../types';
+
+function seasonLine(acc: Account, label: string | undefined) {
+  const s = acc.season;
+  if (!s || s.games === 0) return `${label ?? 'This season'}: no games yet`;
+  return `${label ?? 'Season'} · #${s.rank} · ${signed(s.net)} · ${s.wins}–${s.games - s.wins}`;
+}
 
 export default function LoginScreen() {
   const {
@@ -14,7 +23,13 @@ export default function LoginScreen() {
     switchAccount,
     enterLobby,
     openReplayBrowser,
+    openProfile,
+    liveTables,
+    openLive,
   } = useGameStore();
+  const overview = useOverview();
+  const seasonLabel = overview.data?.seasons.find(s => s.key === overview.data?.current)?.label;
+  const [serverUp, setServerUp] = useState(false);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [view, setView] = useState<'main' | 'create' | 'login'>('main');
   const [newName, setNewName] = useState('');
@@ -57,6 +72,7 @@ export default function LoginScreen() {
       setLoading(false);
       return;
     }
+    setServerUp(true);
 
     setWakeStatus('Connecting...');
     try {
@@ -123,50 +139,61 @@ export default function LoginScreen() {
     if (connected && view === 'login') void fetchAccounts();
   }, [connected, view]);
 
+  const shell = (card: React.ReactNode) => (
+    <div className="game-shell mahjong-felt-bg mahjong-table-frame overflow-y-auto">
+      <div className="min-h-full flex flex-wrap items-center justify-center content-center gap-3 p-3 py-5">
+        <div className="flex flex-col items-center gap-3 w-84 max-w-full">
+          {liveTables.length > 0 && <LiveBanner tables={liveTables} onWatch={id => void openLive(id)} />}
+          {card}
+        </div>
+        {serverUp && <Standings />}
+      </div>
+    </div>
+  );
+
   if (myAccount) {
-    const scoreStr = myAccount.rating > 0 ? `+${myAccount.rating}` : `${myAccount.rating}`;
-    return (
-      <div className="game-shell mahjong-felt-bg mahjong-table-frame flex items-center justify-center p-3">
-        <div className="bg-[#07241b]/90 rounded-2xl p-5 sm:p-7 w-80 max-w-full text-center space-y-3.5 border border-amber-400/25 shadow-2xl">
-          <div className="flex justify-center">
+    return shell(
+      <div className="bg-[#07241b]/90 rounded-2xl p-5 sm:p-7 w-full text-center space-y-3.5 border border-amber-400/25 shadow-2xl">
+        <div className="flex justify-center">
+          <button
+            onClick={() => openProfile(myAccount.username, myAccount.avatarSeed)}
+            aria-label="Open my profile"
+            className="cursor-pointer rounded-lg hover:scale-105 transition"
+          >
             <Avatar seed={myAccount.avatarSeed} size={56} highlight />
-          </div>
-          <div>
-            <h2 className="text-xl font-display font-bold text-amber-100">{myAccount.username}</h2>
-            <p className="text-xs text-emerald-200/70 mt-1 font-mono-num">
-              Score: <span className="text-amber-300 font-semibold">{scoreStr}</span> · Wins:{' '}
-              {myAccount.wins} · Games: {myAccount.gamesPlayed}
-            </p>
-          </div>
-          <button
-            onClick={enterLobby}
-            className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-[#062118] rounded-xl font-semibold transition shadow-md text-sm cursor-pointer"
-          >
-            Enter Lobby
-          </button>
-          <button
-            onClick={openReplayBrowser}
-            className="w-full py-2.5 bg-emerald-800/70 hover:bg-emerald-700/80 text-amber-100 border border-amber-400/20 rounded-xl font-semibold transition text-sm cursor-pointer"
-          >
-            Replays
-          </button>
-          <button
-            onClick={() => {
-              switchAccount();
-              setView('main');
-            }}
-            className="w-full py-1.5 text-emerald-200/60 hover:text-amber-200 text-xs cursor-pointer"
-          >
-            Switch account
           </button>
         </div>
-      </div>
+        <div>
+          <h2 className="text-xl font-display font-bold text-amber-100">{myAccount.username}</h2>
+          <p className="text-xs text-emerald-200/70 mt-1 font-mono-num">{seasonLine(myAccount, seasonLabel)}</p>
+        </div>
+        <button
+          onClick={enterLobby}
+          className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-[#062118] rounded-xl font-semibold transition shadow-md text-sm cursor-pointer"
+        >
+          Enter Lobby
+        </button>
+        <button
+          onClick={openReplayBrowser}
+          className="w-full py-2.5 bg-emerald-800/70 hover:bg-emerald-700/80 text-amber-100 border border-amber-400/20 rounded-xl font-semibold transition text-sm cursor-pointer"
+        >
+          Replays
+        </button>
+        <button
+          onClick={() => {
+            switchAccount();
+            setView('main');
+          }}
+          className="w-full py-1.5 text-emerald-200/60 hover:text-amber-200 text-xs cursor-pointer"
+        >
+          Switch account
+        </button>
+      </div>,
     );
   }
 
-  return (
-    <div className="game-shell mahjong-felt-bg mahjong-table-frame flex items-center justify-center p-3">
-      <div className="bg-[#07241b]/90 rounded-2xl p-5 sm:p-7 w-84 max-w-full space-y-4 border border-amber-400/25 shadow-2xl">
+  return shell(
+      <div className="bg-[#07241b]/90 rounded-2xl p-5 sm:p-7 w-full space-y-4 border border-amber-400/25 shadow-2xl">
         <div className="text-center space-y-1">
           <div className="flex justify-center gap-2 text-lg leading-none">
             <span className="text-amber-200">♠</span>
@@ -256,7 +283,6 @@ export default function LoginScreen() {
             <p className="text-xs text-emerald-200/70 text-center">Select account:</p>
             <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
               {accounts.map(acc => {
-                const scoreStr = acc.rating > 0 ? `+${acc.rating}` : `${acc.rating}`;
                 return (
                   <button
                     key={acc.username}
@@ -267,7 +293,7 @@ export default function LoginScreen() {
                     <div className="text-left flex-1 min-w-0">
                       <div className="font-medium text-sm text-amber-100 truncate">{acc.username}</div>
                       <div className="text-[11px] text-emerald-200/60 font-mono-num">
-                        Score: {scoreStr} · Wins: {acc.wins}
+                        {seasonLine(acc, seasonLabel)}
                       </div>
                     </div>
                   </button>
@@ -289,7 +315,33 @@ export default function LoginScreen() {
             {error && <p className="text-rose-400 text-xs text-center">{error}</p>}
           </div>
         )}
-      </div>
+      </div>,
+  );
+}
+
+// Shown on the home screen while a table is playing; anyone can watch.
+function LiveBanner({ tables, onWatch }: { tables: LiveTable[]; onWatch: (roomId: string) => void }) {
+  return (
+    <div className="w-full space-y-1.5">
+      {tables.map(t => (
+        <button
+          key={t.roomId}
+          onClick={() => onWatch(t.roomId)}
+          className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-rose-950/80 hover:bg-rose-900/90 border border-rose-400/40 shadow-xl transition cursor-pointer text-left"
+        >
+          <span className="relative flex h-2.5 w-2.5 flex-shrink-0">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75" />
+            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500" />
+          </span>
+          <span className="flex-1 min-w-0">
+            <span className="block text-xs font-bold text-rose-100">
+              正在直播{t.rematch ? ' · 历史牌局' : ''}
+            </span>
+            <span className="block text-[11px] text-rose-100/75 truncate">{t.players.map(p => p.username).join(' · ')}</span>
+          </span>
+          <span className="text-xs font-semibold text-rose-50 bg-rose-500/80 rounded-lg px-2.5 py-1 flex-shrink-0">Watch</span>
+        </button>
+      ))}
     </div>
   );
 }

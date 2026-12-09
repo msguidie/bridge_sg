@@ -84,12 +84,14 @@ function createClient(options = {}) {
     return { sha: body.sha, json: decodeJson(body.content) };
   }
 
+  // `json` may also be the file's text, already serialized.
   async function putFile(path, json, message, sha) {
     if (!enabled) return { ok: false, disabled: true };
     const url = `${API_ROOT}/repos/${repo}/contents/${encodePath(path)}`;
     const payload = {
       message: message || `chore(replay): update ${path}`,
-      content: encodeJson(json),
+      content:
+        typeof json === 'string' ? Buffer.from(json, 'utf8').toString('base64') : encodeJson(json),
       branch,
     };
     if (sha) payload.sha = sha;

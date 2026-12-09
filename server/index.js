@@ -9,10 +9,15 @@ const {
   resolvePendingTrick,
   processResign,
   calculateRatingChanges,
+  cardFromId,
+  sortHand,
 } = require('./gameLogic');
 const replayRecorder = require('./replayRecorder');
 const replayStore = require('./replayStore');
+const replayEngine = require('./replayEngine');
 const accountStore = require('./accountStore');
+const seasons = require('./seasons');
+const storage = require('./storage');
 
 const app = express();
 app.use(cors());
@@ -36,57 +41,192 @@ const io = new Server(server, {
 // A seat that stays disconnected this long forfeits (as a timeout).
 const DISCONNECT_GRACE_MS = Number(process.env.DISCONNECT_GRACE_MS) || 2 * 60 * 1000;
 
-// ═══════════════════════════════════════════════════════════
-// Accounts (Initial rating = 0, wins +1 / losses -1)
-// Persisted by accountStore: local file + GitHub replay repo when configured.
-// ═══════════════════════════════════════════════════════════
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-const { accounts } = accountStore;
-
-app.get('/api/accounts', async (_req, res) => {
-  await accountStore.ready;
-  res.json(
-    Object.values(accounts).sort((a, b) => (b.rating || 0) - (a.rating || 0)),
-  );
-});
-
-app.post('/api/accounts', async (req, res) => {
-  await accountStore.ready;
-  const { username } = req.body || {};
-  if (!username || typeof username !== 'string' || !username.trim()) {
-    return res.status(400).json({ error: 'Username is required' });
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
   }
-  const trimmed = username.trim().slice(0, 16);
-  if (accounts[trimmed]) {
-    return res.status(409).json({ error: 'Account already exists' });
-  }
-  const acct = {
-    username: trimmed,
-    avatarSeed: Math.floor(Math.random() * 100000),
-    rating: 0,
-    gamesPlayed: 0,
-    wins: 0,
-    createdAt: Date.now(),
-  };
-  accounts[trimmed] = acct;
-  accountStore.save();
-  res.status(201).json(acct);
-});
-
-// ═══════════════════════════════════════════════════════════
-// Replay REST API (mirrored from 08162026-main/server/index.js)
-// ═══════════════════════════════════════════════════════════
+  return a;
+}
 
 function replaySafe(fn) {
   try {
-    fn();
+    return fn();
   } catch (err) {
     console.error('[replay] hook failed:', err?.message || err);
+    return null;
   }
 }
 
+// ═══════════════════════════════════════════════════════════
+// Data: accounts (names only) and finished games, loaded once at start.
+// Scores are computed from the games (seasons.js); see storage.js for where
+// everything is kept.
+// ═══════════════════════════════════════════════════════════
+
+let dataLoaded = false;
+const LOADING_ERROR = 'Server is still loading data. Try again in a moment.';
+
+const dataReady = (async () => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await Promise.all([accountStore.load(), replayStore.load()]);
+      dataLoaded = true;
+      broadcastLobby();
+      return;
+    } catch (err) {
+      console.error(`[data] load attempt ${attempt} failed: ${err?.message || err}`);
+      await sleep(Math.min(30000, 1000 * attempt));
+    }
+  }
+})();
+
+function awaitData(timeoutMs = 15000) {
+  if (dataLoaded) return Promise.resolve(true);
+  return Promise.race([dataReady.then(() => true), sleep(timeoutMs).then(() => false)]);
+}
+
+// Accounts deleted by hand keep their games; give them a stable avatar.
+function avatarFor(username) {
+  const acct = accountStore.get(username);
+  if (acct) return acct.avatarSeed;
+  let h = 7;
+  for (const ch of String(username)) h = (h * 31 + ch.codePointAt(0)) % 100000;
+  return h;
+}
+
+function seasonSummary(row) {
+  return row
+    ? { net: row.net, games: row.games, wins: row.wins, rank: row.rank }
+    : { net: 0, games: 0, wins: 0, rank: null };
+}
+
+function currentStandings(now = Date.now()) {
+  const info = seasons.seasonForTime(now);
+  return { info, rows: seasons.computeStandings(replayStore.entries(info.key)) };
+}
+
+function publicAccount(acct, row) {
+  return {
+    username: acct.username,
+    avatarSeed: acct.avatarSeed,
+    createdAt: acct.createdAt,
+    season: seasonSummary(row),
+  };
+}
+
+function accountWithSeason(acct) {
+  const { rows } = currentStandings();
+  return publicAccount(acct, rows.find(r => r.username === acct.username));
+}
+
+// ═══════════════════════════════════════════════════════════
+// Accounts API
+// ═══════════════════════════════════════════════════════════
+
+app.get('/api/accounts', async (_req, res) => {
+  if (!(await awaitData())) return res.status(503).json({ error: LOADING_ERROR });
+  await accountStore.refreshIfStale();
+  const { rows } = currentStandings();
+  const byName = new Map(rows.map(r => [r.username, r]));
+  const list = accountStore.list().map(a => publicAccount(a, byName.get(a.username)));
+  list.sort(
+    (a, b) =>
+      (a.season.rank ?? Infinity) - (b.season.rank ?? Infinity) || a.username.localeCompare(b.username),
+  );
+  res.json(list);
+});
+
+app.post('/api/accounts', async (req, res) => {
+  if (!(await awaitData())) return res.status(503).json({ error: LOADING_ERROR });
+  const error = accountStore.validateName(req.body?.username);
+  if (error) return res.status(400).json({ error });
+  try {
+    const acct = await accountStore.create(req.body.username);
+    if (!acct) return res.status(409).json({ error: 'Account already exists' });
+    res.status(201).json(publicAccount(acct, null));
+  } catch (err) {
+    console.error('[accounts] create failed:', err?.message || err);
+    res.status(503).json({ error: 'Could not save the account. Try again.' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════
+// Seasons API: standings, awards, championship points, 3-day trend
+// ═══════════════════════════════════════════════════════════
+
+function seasonData(n, now) {
+  const info = seasons.seasonInfo(n);
+  const games = replayStore.entries(info.key);
+  const rows = seasons.computeStandings(games);
+  return { info, games, rows, awards: seasons.computeAwards(rows), completed: now >= info.end };
+}
+
+// Championship points of every finished season up to S<lastN>.
+function totalsUpTo(lastN, now) {
+  const finished = [];
+  for (let n = 1; n <= lastN; n++) {
+    const s = seasonData(n, now);
+    if (s.completed) finished.push(s);
+  }
+  return seasons.computeTotals(finished);
+}
+
+app.get('/api/seasons', async (_req, res) => {
+  if (!(await awaitData())) return res.status(503).json({ error: LOADING_ERROR });
+  const now = Date.now();
+  const currentN = seasons.seasonNumberAt(now);
+  const list = [];
+  for (let n = currentN; n >= 0; n--) {
+    const s = seasonData(n, now);
+    list.push({
+      ...s.info,
+      completed: s.completed,
+      games: s.games.length,
+      champions: s.rows.filter(r => r.rank === 1).map(r => r.username),
+    });
+  }
+  const totals = totalsUpTo(currentN, now);
+  res.json({
+    now,
+    current: seasons.seasonKey(currentN),
+    seasons: list,
+    totals: totals.rows.map(r => ({ ...r, avatarSeed: avatarFor(r.username) })),
+  });
+});
+
+app.get('/api/seasons/:key', async (req, res) => {
+  if (!(await awaitData())) return res.status(503).json({ error: LOADING_ERROR });
+  const now = Date.now();
+  const n = seasons.parseSeasonKey(req.params.key);
+  if (n === null || n > seasons.seasonNumberAt(now)) {
+    return res.status(404).json({ error: 'Season not found' });
+  }
+  const s = seasonData(n, now);
+  const points = n > 0 && s.completed ? totalsUpTo(n, now).perSeason.find(p => p.key === s.info.key) || null : null;
+  res.json({
+    season: { ...s.info, completed: s.completed },
+    now,
+    games: s.games.length,
+    rows: s.rows.map(r => ({ ...r, avatarSeed: avatarFor(r.username) })),
+    awards: s.awards,
+    points,
+    trend: seasons.computeTrend(s.info, s.games, now),
+  });
+});
+
+// ═══════════════════════════════════════════════════════════
+// Replay REST API
+// ═══════════════════════════════════════════════════════════
+
 app.get('/api/replays', async (req, res) => {
   try {
+    if (!(await awaitData())) return res.status(503).json({ error: LOADING_ERROR });
     res.json(await replayStore.listGames({ limit: req.query.limit, offset: req.query.offset }));
   } catch (err) {
     console.error('[replay] list failed:', err?.message || err);
@@ -95,7 +235,7 @@ app.get('/api/replays', async (req, res) => {
 });
 
 app.get('/api/replays/status', (_req, res) => {
-  res.json(replayStore.status());
+  res.json({ ...replayStore.status(), loaded: dataLoaded });
 });
 
 app.get('/api/replays/:id', async (req, res) => {
@@ -140,11 +280,16 @@ app.get('/api/replays/:id/raw', async (req, res) => {
 
 // ═══════════════════════════════════════════════════════════
 // Waiting Room (Lobby) — Strictly 4 players
+// Table switches (historical rematch, everyone anonymous) belong to the
+// table; changing one cancels everybody's ready. "Anonymous me" is personal.
 // ═══════════════════════════════════════════════════════════
 
-let waitingRoom = {
+const waitingRoom = {
   players: [], // { socketId, username, avatarSeed, ready }
+  options: { rematch: false, anonymous: false },
+  starting: false, // a rematch deal is being loaded
 };
+const anonPrefs = new Map(); // username -> wants to play anonymously
 
 function lobbySnapshot() {
   return {
@@ -152,21 +297,27 @@ function lobbySnapshot() {
       username: p.username,
       avatarSeed: p.avatarSeed,
       ready: p.ready,
+      anon: !!anonPrefs.get(p.username),
     })),
+    options: { ...waitingRoom.options },
+    starting: waitingRoom.starting,
+    rematchPool: replayStore.rematchPoolSize(),
   };
 }
 
+// Everyone gets it: players still on a result or replay screen see who is ready.
 function broadcastLobby() {
-  const payload = lobbySnapshot();
-  for (const p of waitingRoom.players) {
-    io.to(p.socketId).emit('lobby_update', payload);
-  }
+  io.emit('lobby_update', lobbySnapshot());
 }
 
 function removeFromLobby(socketId) {
   const before = waitingRoom.players.length;
   waitingRoom.players = waitingRoom.players.filter(p => p.socketId !== socketId);
   if (waitingRoom.players.length !== before) broadcastLobby();
+}
+
+function notifyLobby(message, type = 'warn') {
+  for (const p of waitingRoom.players) io.to(p.socketId).emit('notice', { message, type });
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -184,16 +335,60 @@ function findActiveGame(username) {
   return null;
 }
 
+// Anonymous seats show "P1".."P4" and a blank avatar until the game is over.
+function isMasked(room) {
+  return !!room.anon && room.state.phase !== 'GAME_OVER';
+}
+
+function displayName(room, seat) {
+  return (isMasked(room) && room.anon[seat]) || room.players[seat].username;
+}
+
+function maskPlayers(room, players) {
+  if (!isMasked(room)) return players;
+  players.forEach((p, idx) => {
+    if (!room.anon[idx]) return;
+    p.username = room.anon[idx];
+    p.avatarSeed = -1;
+  });
+  return players;
+}
+
+// What the original game of a historical rematch was; only sent once the rematch is over.
+function rematchInfo(room) {
+  const e = room.rematchSource;
+  if (!e) return null;
+  return {
+    id: e.id,
+    t: e.t,
+    players: e.players,
+    anon: e.anon || null,
+    roles: e.roles,
+    contract: e.contract,
+    calledCard: e.calledCard,
+    winnerSide: e.winnerSide,
+    reason: e.reason || null,
+    lordTricks: e.lordTricks,
+    rebelTricks: e.rebelTricks,
+    deltas: e.deltas || null,
+  };
+}
+
 // Game view plus each seat's connection state (kept on the room, not in game state).
 function viewFor(room, seat) {
   const view = clientViewForPlayer(room.state, seat);
   view.serverNow = Date.now();
+  view.mult = room.mult;
+  view.rematch = !!room.rematchOf;
+  view.anon = room.anon ? [...room.anon] : null;
   view.players.forEach((p, idx) => {
     const rp = room.players[idx];
     p.connected = !!rp?.connected;
     p.disconnectDeadline =
       rp && !rp.connected && rp.disconnectedAt ? rp.disconnectedAt + DISCONNECT_GRACE_MS : null;
   });
+  maskPlayers(room, view.players);
+  if (room.state.phase === 'GAME_OVER' && room.rematchSource) view.rematchInfo = rematchInfo(room);
   return view;
 }
 
@@ -218,21 +413,18 @@ function finalizeFinishedGame(room) {
     room.trickResolveTimer = null;
   }
 
-  const changes =
-    room.state.gameResult?.ratingChanges || calculateRatingChanges(room.state);
-
-  for (let i = 0; i < room.state.players.length; i++) {
-    const gp = room.state.players[i];
-    const acct = accounts[gp.username];
-    if (acct) {
-      acct.gamesPlayed += 1;
-      const delta = changes[i] ?? 0;
-      if (delta > 0) acct.wins += 1;
-      acct.rating = (acct.rating || 0) + delta;
-    }
+  // A historical rematch counts double. The standings are computed from the
+  // recorded game (replayStore), so recording it is all the scoring there is.
+  const result = room.state.gameResult;
+  if (result) {
+    const base = Array.isArray(result.ratingChanges) && result.ratingChanges.length
+      ? result.ratingChanges
+      : calculateRatingChanges(room.state);
+    result.ratingChanges = base.map(delta => delta * (room.mult || 1));
   }
-  accountStore.save();
   replaySafe(() => replayRecorder.finish(room));
+  broadcastLive();
+  broadcastLobby(); // the rematch pool grew
 }
 
 function forfeitOnTimeout(room, seat) {
@@ -246,6 +438,7 @@ function forfeitOnTimeout(room, seat) {
   emitGameStateToRoom(room, 'game_state_update', {
     lastAction: { type: 'TIMEOUT', actingPlayer: seat, payload: {} },
   });
+  pushLive(room);
 }
 
 function scheduleTrickResolve(room) {
@@ -264,6 +457,7 @@ function scheduleTrickResolve(room) {
     try {
       const res = resolvePendingTrick(room.state);
       if (!res) return;
+      replaySafe(() => replayRecorder.onTrickResolved(room, res.winnerIndex));
 
       if (room.state.phase === 'GAME_OVER') {
         finalizeFinishedGame(room);
@@ -276,20 +470,33 @@ function scheduleTrickResolve(room) {
           payload: { winnerIndex: res.winnerIndex },
         },
       });
+      pushLive(room);
     } catch (err) {
       console.error(`[room ${room.id}] trick resolve failed:`, err);
     }
   }, delay);
 }
 
-function checkGameStart() {
-  const ps = waitingRoom.players;
-  if (ps.length !== 4) return;
-  if (!ps.every(p => p.ready)) return;
+function validDeal(record) {
+  const hands = record?.setup?.hands;
+  if (!Array.isArray(hands) || hands.length !== 4) return false;
+  const seen = new Set();
+  for (const hand of hands) {
+    if (!Array.isArray(hand) || hand.length !== 13) return false;
+    for (const id of hand) {
+      if (!cardFromId(id) || seen.has(id)) return false;
+      seen.add(id);
+    }
+  }
+  return Number.isInteger(record.first) && record.first >= 0 && record.first < 4;
+}
 
+// Seats are always drawn at random. A historical rematch deals the old hands
+// seat by seat and the old first bidder opens again.
+function startGame(lobbyPlayers, source) {
   const now = Date.now();
   const roomId = `game-${now}-${Math.random().toString(36).slice(2, 6)}`;
-  const roomPlayers = ps.map((p, idx) => ({
+  const roomPlayers = shuffle(lobbyPlayers).map((p, idx) => ({
     socketId: p.socketId,
     username: p.username,
     avatarSeed: p.avatarSeed,
@@ -298,10 +505,26 @@ function checkGameStart() {
     disconnectedAt: null,
   }));
 
-  waitingRoom.players = [];
+  const gameState = source
+    ? createInitialGameState(roomPlayers, { firstPlayerIndex: source.record.first })
+    : createInitialGameState(roomPlayers); // the first bidder is drawn at random
+  if (source) {
+    gameState.players.forEach((p, idx) => {
+      p.hand = sortHand(source.record.setup.hands[idx].map(cardFromId));
+    });
+  }
 
-  // The first bidder is drawn at random.
-  const gameState = createInitialGameState(roomPlayers);
+  // Everyone (table switch) or whoever chose "anonymous me", numbered at random.
+  const anonSeats = roomPlayers
+    .map((p, idx) => (waitingRoom.options.anonymous || anonPrefs.get(p.username) ? idx : -1))
+    .filter(idx => idx !== -1);
+  let anon = null;
+  if (anonSeats.length > 0) {
+    anon = [null, null, null, null];
+    shuffle(anonSeats).forEach((seat, k) => {
+      anon[seat] = `P${k + 1}`;
+    });
+  }
 
   const room = {
     id: roomId,
@@ -311,6 +534,12 @@ function checkGameStart() {
     lastPlayerAction: now,
     ratingsCommitted: false,
     trickResolveTimer: null,
+    mult: source ? 2 : 1,
+    rematchOf: source ? source.entry.id : null,
+    rematchSource: source ? source.entry : null,
+    anon,
+    recording: null,
+    liveCount: 0,
   };
   gameRooms.set(roomId, room);
   replaySafe(() => replayRecorder.begin(room));
@@ -326,6 +555,176 @@ function checkGameStart() {
       state: viewFor(room, i),
     });
   }
+
+  broadcastLobby();
+  broadcastLive();
+  offerNextGame(room);
+}
+
+async function checkGameStart() {
+  if (waitingRoom.starting) return;
+  const ready = [...waitingRoom.players];
+  if (ready.length !== 4 || !ready.every(p => p.ready)) return;
+
+  if (!waitingRoom.options.rematch) {
+    waitingRoom.players = [];
+    startGame(ready, null);
+    return;
+  }
+
+  waitingRoom.starting = true;
+  broadcastLobby();
+  let source = null;
+  try {
+    source = await replayStore.pickRematchSource();
+  } catch (err) {
+    console.error('[lobby] rematch pick failed:', err?.message || err);
+  }
+  waitingRoom.starting = false;
+
+  // Someone may have left, cancelled or changed a switch while the deal loaded.
+  const now = waitingRoom.players;
+  const unchanged =
+    now.length === 4 && now.every(p => p.ready) && ready.every(p => now.includes(p)) && waitingRoom.options.rematch;
+  if (!unchanged) {
+    broadcastLobby();
+    return;
+  }
+  if (!source || !validDeal(source.record)) {
+    for (const p of waitingRoom.players) p.ready = false;
+    broadcastLobby();
+    notifyLobby('No historical deal could be loaded. Ready up again to retry.');
+    return;
+  }
+  waitingRoom.players = [];
+  startGame(ready, source);
+}
+
+// ═══════════════════════════════════════════════════════════
+// Live spectating. Spectators get every frame of the running game (the
+// replay engine run over the live recording, so they see exactly what a
+// replay shows), then each new frame as it happens. Frames are numbered;
+// a client that misses one asks for the whole list again.
+// ═══════════════════════════════════════════════════════════
+
+const SPECTATE_PREFIX = 'spectate:';
+
+function spectateChannel(roomId) {
+  return SPECTATE_PREFIX + roomId;
+}
+
+function hasSpectators(room) {
+  const members = io.sockets.adapter.rooms.get(spectateChannel(room.id));
+  return !!members && members.size > 0;
+}
+
+function liveFrames(room) {
+  if (!room.recording) return [];
+  try {
+    const { frames } = replayEngine.reconstruct(room.recording);
+    for (const frame of frames) maskPlayers(room, frame.state.players);
+    return frames;
+  } catch (err) {
+    console.error(`[spectate] ${room.id} frames failed:`, err?.message || err);
+    return [];
+  }
+}
+
+// After the game: who was behind each P-number.
+function revealFor(room) {
+  if (!room.anon || room.state.phase !== 'GAME_OVER') return null;
+  return room.anon.map((label, idx) =>
+    label ? { label, username: room.players[idx].username, avatarSeed: room.players[idx].avatarSeed } : null,
+  );
+}
+
+function spectatePayload(room, frames, from) {
+  const over = room.state.phase === 'GAME_OVER';
+  return {
+    roomId: room.id,
+    from,
+    frames: frames.slice(from),
+    total: frames.length,
+    over,
+    mult: room.mult,
+    rematch: !!room.rematchOf,
+    anon: room.anon ? [...room.anon] : null,
+    reveal: revealFor(room),
+    rematchInfo: over ? rematchInfo(room) : null,
+  };
+}
+
+function pushLive(room) {
+  if (!room || !hasSpectators(room)) return;
+  const frames = liveFrames(room);
+  const from = Math.min(room.liveCount || 0, frames.length);
+  if (frames.length === from) return;
+  io.to(spectateChannel(room.id)).emit('spectate_frames', spectatePayload(room, frames, from));
+  room.liveCount = frames.length;
+}
+
+function liveTables() {
+  return [...gameRooms.values()]
+    .filter(room => room.state.phase !== 'GAME_OVER')
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map(room => ({
+      roomId: room.id,
+      startedAt: room.createdAt,
+      phase: room.state.phase,
+      rematch: !!room.rematchOf,
+      anonymous: !!room.anon,
+      players: maskPlayers(
+        room,
+        room.players.map(p => ({ username: p.username, avatarSeed: p.avatarSeed })),
+      ),
+    }));
+}
+
+function broadcastLive() {
+  io.emit('live_tables', liveTables());
+}
+
+app.get('/api/live', (_req, res) => {
+  res.json(liveTables());
+});
+
+// Spectators still looking at a finished table can follow the next one.
+function offerNextGame(newRoom) {
+  for (const [name, members] of io.sockets.adapter.rooms) {
+    if (!name.startsWith(SPECTATE_PREFIX) || members.size === 0) continue;
+    const old = gameRooms.get(name.slice(SPECTATE_PREFIX.length));
+    if (old && old.id === newRoom.id) continue;
+    if (old && old.state.phase !== 'GAME_OVER') continue;
+    io.to(name).emit('spectate_next', { roomId: newRoom.id });
+  }
+}
+
+function endForSpectators(room, reason) {
+  io.to(spectateChannel(room.id)).emit('spectate_ended', { roomId: room.id, reason });
+}
+
+function leaveSpectating(socket) {
+  for (const name of socket.rooms) {
+    if (name.startsWith(SPECTATE_PREFIX)) socket.leave(name);
+  }
+}
+
+function closeRoom(room, reason) {
+  for (const p of room.players) {
+    if (p.socketId) {
+      io.to(p.socketId).emit('room_closed', { reason });
+      const s = io.sockets.sockets.get(p.socketId);
+      if (s) s.leave(room.id);
+    }
+  }
+  if (room.trickResolveTimer) {
+    clearTimeout(room.trickResolveTimer);
+    room.trickResolveTimer = null;
+  }
+  if (room.state.phase !== 'GAME_OVER') endForSpectators(room, reason);
+  replaySafe(() => replayRecorder.discard(room));
+  gameRooms.delete(room.id);
+  broadcastLive();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -347,20 +746,26 @@ function handle(socket, event, handler) {
   });
 }
 
+function lobbyEntry(socket) {
+  return waitingRoom.players.find(x => x.socketId === socket.id) || null;
+}
+
 io.on('connection', socket => {
   handle(socket, 'login', async ({ username }, ack) => {
-    await accountStore.ready;
-    const acct = typeof username === 'string' ? accounts[username] : null;
+    if (!(await awaitData())) return ack({ error: LOADING_ERROR, retry: true });
+    await accountStore.refreshIfStale();
+    const acct = accountStore.get(username);
     if (!acct) return ack({ error: 'Account not found' });
     socketUsers.set(socket.id, acct.username);
-    ack({ ok: true, success: true, account: acct, inGame: !!findActiveGame(acct.username) });
+    ack({ ok: true, success: true, account: accountWithSeason(acct), inGame: !!findActiveGame(acct.username) });
   });
 
   handle(socket, 'enter_lobby', (_payload, ack) => {
     const username = socketUsers.get(socket.id);
     if (!username) return ack({ action: 'error', error: 'Login required' });
-    const acct = accounts[username];
+    const acct = accountStore.get(username);
     if (!acct) return ack({ action: 'error', error: 'Account not found' });
+    leaveSpectating(socket);
 
     // Seamless Reconnect if user is in an active game
     const active = findActiveGame(username);
@@ -384,7 +789,7 @@ io.on('connection', socket => {
 
       emitGameStateToRoom(room, 'game_state_update', {});
       if (wasDisconnected) {
-        socket.to(roomId).emit('player_reconnected', { username, seatIndex: seat });
+        socket.to(roomId).emit('player_reconnected', { username: displayName(room, seat), seatIndex: seat });
       }
       return ack({ action: 'rejoin_game' });
     }
@@ -406,12 +811,37 @@ io.on('connection', socket => {
     ack({ action: 'lobby', lobbyState: lobbySnapshot() });
   });
 
-  handle(socket, 'toggle_ready', () => {
-    const p = waitingRoom.players.find(x => x.socketId === socket.id);
-    if (!p) return;
+  handle(socket, 'toggle_ready', async () => {
+    const p = lobbyEntry(socket);
+    if (!p || waitingRoom.starting) return;
     p.ready = !p.ready;
     broadcastLobby();
-    checkGameStart();
+    await checkGameStart();
+  });
+
+  // Table switches: { key: 'rematch' | 'anonymous', value: boolean }
+  handle(socket, 'set_table_option', ({ key, value }, ack) => {
+    const p = lobbyEntry(socket);
+    if (!p) return ack({ error: 'Not in the lobby' });
+    if (key !== 'rematch' && key !== 'anonymous') return ack({ error: 'Unknown option' });
+    const on = !!value;
+    if (key === 'rematch' && on && replayStore.rematchPoolSize() === 0) {
+      return ack({ error: `Historical deals unlock after more than ${replayStore.REMATCH_EXCLUDE_RECENT} games` });
+    }
+    if (waitingRoom.options[key] !== on) {
+      waitingRoom.options[key] = on;
+      for (const x of waitingRoom.players) x.ready = false;
+      broadcastLobby();
+    }
+    ack({ ok: true });
+  });
+
+  handle(socket, 'toggle_anon', (_payload, ack) => {
+    const p = lobbyEntry(socket);
+    if (!p) return ack({ error: 'Not in the lobby' });
+    anonPrefs.set(p.username, !anonPrefs.get(p.username));
+    broadcastLobby();
+    ack({ ok: true, anon: anonPrefs.get(p.username) });
   });
 
   handle(socket, 'leave_lobby', () => {
@@ -454,6 +884,7 @@ io.on('connection', socket => {
     emitGameStateToRoom(room, 'game_state_update', {
       lastAction: res.result,
     });
+    pushLive(room);
     ack({ ok: true });
   });
 
@@ -463,6 +894,7 @@ io.on('connection', socket => {
     if (!room) return;
     const playerIdx = room.players.findIndex(p => p.socketId === socket.id);
     if (playerIdx === -1) return;
+    if (room.state.phase === 'GAME_OVER') return;
 
     room.lastPlayerAction = Date.now();
     if (room.trickResolveTimer) {
@@ -476,6 +908,7 @@ io.on('connection', socket => {
     emitGameStateToRoom(room, 'game_state_update', {
       lastAction: { type: 'RESIGN', actingPlayer: playerIdx, payload: {} },
     });
+    pushLive(room);
   });
 
   // ── Quit Room (Return everyone to lobby) ──
@@ -484,22 +917,31 @@ io.on('connection', socket => {
     if (!room) return;
     const playerIdx = room.players.findIndex(p => p.socketId === socket.id);
     if (playerIdx === -1) return;
+    closeRoom(room, `${displayName(room, playerIdx)} left the room`);
+  });
 
-    const quitterName = room.players[playerIdx].username;
-    if (room.trickResolveTimer) {
-      clearTimeout(room.trickResolveTimer);
-      room.trickResolveTimer = null;
-    }
+  // ── Live tables & spectating (no login needed) ──
+  handle(socket, 'live_list', (_payload, ack) => {
+    ack({ tables: liveTables() });
+  });
 
-    for (const p of room.players) {
-      if (p.socketId) {
-        io.to(p.socketId).emit('room_closed', { reason: `${quitterName} left the room` });
-        const s = io.sockets.sockets.get(p.socketId);
-        if (s) s.leave(roomId);
-      }
+  handle(socket, 'spectate_join', ({ roomId }, ack) => {
+    let room = typeof roomId === 'string' ? gameRooms.get(roomId) : null;
+    if (!room && typeof roomId !== 'string') {
+      const [latest] = liveTables();
+      room = latest ? gameRooms.get(latest.roomId) : null;
     }
-    replaySafe(() => replayRecorder.discard(room));
-    gameRooms.delete(roomId);
+    if (!room) return ack({ error: 'This game is no longer available' });
+    leaveSpectating(socket);
+    socket.join(spectateChannel(room.id));
+    const frames = liveFrames(room);
+    room.liveCount = Math.max(room.liveCount || 0, frames.length);
+    ack({ ok: true, ...spectatePayload(room, frames, 0) });
+  });
+
+  handle(socket, 'spectate_leave', (_payload, ack) => {
+    leaveSpectating(socket);
+    ack({ ok: true });
   });
 
   // ── Liveness probe (clients ask when they come back from the background) ──
@@ -523,10 +965,13 @@ io.on('connection', socket => {
       room.players[seat].connected = false;
       room.players[seat].disconnectedAt = Date.now();
       emitGameStateToRoom(room, 'game_state_update', {});
-      socket.to(roomId).emit('player_disconnected', { username, seatIndex: seat });
+      socket.to(roomId).emit('player_disconnected', { username: displayName(room, seat), seatIndex: seat });
       break;
     }
   });
+
+  // A fresh page learns about running tables straight away.
+  socket.emit('live_tables', liveTables());
 });
 
 // ═══════════════════════════════════════════════════════════
@@ -540,28 +985,15 @@ setInterval(() => {
   const now = Date.now();
   for (const [roomId, room] of gameRooms) {
     if (room.state.phase === 'GAME_OVER' && now - room.createdAt > 5 * 60 * 1000) {
-      replaySafe(() => replayRecorder.discard(room));
       gameRooms.delete(roomId);
       continue;
     }
     if (now - room.createdAt > ROOM_MAX_AGE_MS) {
-      for (const p of room.players) {
-        if (p.socketId) {
-          io.to(p.socketId).emit('room_closed', { reason: 'Game timed out (max duration reached)' });
-        }
-      }
-      replaySafe(() => replayRecorder.discard(room));
-      gameRooms.delete(roomId);
+      closeRoom(room, 'Game timed out (max duration reached)');
       continue;
     }
     if (room.state.phase !== 'GAME_OVER' && now - room.lastPlayerAction > INACTIVITY_TIMEOUT_MS) {
-      for (const p of room.players) {
-        if (p.socketId) {
-          io.to(p.socketId).emit('room_closed', { reason: 'Room closed due to 10 minutes of inactivity' });
-        }
-      }
-      replaySafe(() => replayRecorder.discard(room));
-      gameRooms.delete(roomId);
+      closeRoom(room, 'Room closed due to 10 minutes of inactivity');
     }
   }
 }, 60 * 1000);
@@ -590,6 +1022,23 @@ setInterval(() => {
     }
   }
 }, 1000);
+
+// ═══════════════════════════════════════════════════════════
+// Shutdown: Render stops the old instance on every deploy. Finish the queued
+// GitHub writes first so no finished game is lost.
+// ═══════════════════════════════════════════════════════════
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[server] ${signal}: saving queued writes before exit`);
+  const done = await storage.get().flush(25000);
+  console.log(done ? '[server] all writes saved' : '[server] gave up waiting for writes');
+  process.exit(0);
+}
+process.once('SIGTERM', () => void shutdown('SIGTERM'));
+process.once('SIGINT', () => void shutdown('SIGINT'));
 
 // ═══════════════════════════════════════════════════════════
 // Start standalone server (Render) or export for Vite dev server

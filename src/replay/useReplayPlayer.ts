@@ -25,7 +25,9 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-export function useReplayPlayer(frameCount: number): ReplayPlayer {
+// `keyboard`: Space / ← / → drive this player (off when two replays share the
+// screen: each side is driven with the mouse).
+export function useReplayPlayer(frameCount: number, { keyboard = true }: { keyboard?: boolean } = {}): ReplayPlayer {
   const [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<ReplaySpeed>(1);
@@ -84,6 +86,7 @@ export function useReplayPlayer(frameCount: number): ReplayPlayer {
   handlersRef.current = { togglePlay, stepForward, stepBack };
 
   useEffect(() => {
+    if (!keyboard) return;
     const handler = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -100,7 +103,7 @@ export function useReplayPlayer(frameCount: number): ReplayPlayer {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, []);
+  }, [keyboard]);
 
   return {
     index: Math.min(index, lastIndex),

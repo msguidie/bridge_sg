@@ -94,15 +94,44 @@ export interface GameState {
   legalCardIds: number[];
   players: PlayerView[];
   serverNow?: number; // live games: server clock at send time
+  mult?: number; // 2 in a historical rematch (wins and losses count double)
+  rematch?: boolean; // dealt from a historical game
+  anon?: AnonLabels | null; // "P1".. per anonymous seat, null elsewhere
+  rematchInfo?: RematchInfo | null; // the original game, once the rematch is over
+}
+
+// Index = seat; "P2" for a seat that played anonymously.
+export type AnonLabels = (string | null)[];
+
+// The game a historical rematch was dealt from (seat by seat: the same seat
+// held the same hand).
+export interface RematchInfo {
+  id: string;
+  t: number;
+  players: string[];
+  anon: AnonLabels | null;
+  roles: PlayerRole[] | null;
+  contract: Contract | null;
+  calledCard: Card | null;
+  winnerSide: 'LORD_WIN' | 'REBEL_WIN' | null;
+  reason: 'TRICKS' | 'FORFEIT' | 'TIMEOUT' | null;
+  lordTricks: number;
+  rebelTricks: number;
+  deltas: number[] | null;
+}
+
+export interface SeasonSummary {
+  net: number;
+  games: number;
+  wins: number;
+  rank: number | null;
 }
 
 export interface Account {
   username: string;
-  rating: number;
-  gamesPlayed: number;
-  wins: number;
   avatarSeed: number;
   createdAt?: number;
+  season: SeasonSummary; // the current season
 }
 
 export type ConnectionStatus =
@@ -121,16 +150,27 @@ export type AppPhase =
   | 'WAITING_ROOM'
   | 'GAME'
   | 'REPLAY_BROWSER'
-  | 'REPLAY_VIEWER';
+  | 'REPLAY_VIEWER'
+  | 'COMPARE'
+  | 'LIVE';
 
 export interface LobbyPlayer {
   username: string;
   avatarSeed: number;
   ready: boolean;
+  anon: boolean; // chose "anonymous me"
+}
+
+export interface TableOptions {
+  rematch: boolean; // deal a historical game
+  anonymous: boolean; // everyone plays as P1..P4
 }
 
 export interface LobbyState {
   players: LobbyPlayer[];
+  options: TableOptions;
+  starting: boolean; // a historical deal is being loaded
+  rematchPool: number; // deals that can be drawn
 }
 
 export interface ActionResult {
@@ -151,9 +191,14 @@ export interface ReplayIndexEntry {
   calledCard: Card | null;
   winnerSide: 'LORD_WIN' | 'REBEL_WIN' | null;
   winners: number[];
+  deltas?: number[];
+  reason?: 'TRICKS' | 'FORFEIT' | 'TIMEOUT' | null;
   lordTricks: number;
   rebelTricks: number;
   turns: number;
+  mult?: number;
+  rematchOf?: string;
+  anon?: AnonLabels;
 }
 
 export interface ReplayFrame {
@@ -183,6 +228,119 @@ export interface ReplayData {
       contract: Contract | null;
       calledCard: Card | null;
     } | null;
+    mult?: number;
+    rematchOf?: string | null;
+    anon?: AnonLabels | null;
   };
   frames: ReplayFrame[];
+}
+
+// ── Seasons ──
+
+export interface SeasonInfo {
+  key: string; // 'preseason', 's1', 's2', ...
+  n: number;
+  label: string;
+  preseason: boolean;
+  start: number | null; // null: the preseason has no fixed start
+  end: number;
+  completed: boolean;
+  games?: number;
+  champions?: string[];
+}
+
+export interface RoleRecord {
+  games: number;
+  wins: number;
+}
+
+export interface StandingRow {
+  username: string;
+  avatarSeed: number;
+  games: number;
+  wins: number;
+  losses: number;
+  net: number;
+  rank: number;
+  winRate: number;
+  roles: { LORD: RoleRecord; LOYALIST: RoleRecord; REBEL: RoleRecord };
+}
+
+export interface RoleAward {
+  players: string[];
+  wins: number;
+  games: number;
+}
+
+export interface SeasonAwards {
+  bestLord: RoleAward | null;
+  bestLoyalist: RoleAward | null;
+  mostGames: { players: string[]; games: number } | null;
+}
+
+export interface SeasonPointsBreakdown {
+  rankPoints: number;
+  streakBonus: number;
+  awardPoints: number;
+  total: number;
+  streak: number;
+}
+
+export interface SeasonDetail {
+  season: SeasonInfo;
+  now: number;
+  games: number;
+  rows: StandingRow[];
+  awards: SeasonAwards;
+  // Championship points, once a real season is over.
+  points: {
+    key: string;
+    champions: string[];
+    streaks: Record<string, number>;
+    points: Record<string, SeasonPointsBreakdown>;
+  } | null;
+  trend: { points: number[]; series: Record<string, number[]> };
+}
+
+export interface TotalsRow {
+  username: string;
+  avatarSeed: number;
+  points: number;
+  titles: number;
+  rank: number;
+  seasons: Record<
+    string,
+    { rank: number | null; rankPoints: number; streakBonus: number; awardPoints: number; total: number }
+  >;
+}
+
+export interface SeasonsOverview {
+  now: number;
+  current: string;
+  seasons: SeasonInfo[]; // newest first
+  totals: TotalsRow[];
+}
+
+// ── Live tables & spectating ──
+
+export interface LiveTable {
+  roomId: string;
+  startedAt: number;
+  phase: GameState['phase'];
+  rematch: boolean;
+  anonymous: boolean;
+  players: { username: string; avatarSeed: number }[];
+}
+
+export interface SpectatePayload {
+  roomId: string;
+  from: number; // index of frames[0]
+  frames: ReplayFrame[];
+  total: number;
+  over: boolean;
+  mult: number;
+  rematch: boolean;
+  anon: AnonLabels | null;
+  reveal: ({ label: string; username: string; avatarSeed: number } | null)[] | null;
+  rematchInfo: RematchInfo | null;
 }

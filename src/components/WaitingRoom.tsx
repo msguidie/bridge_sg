@@ -2,12 +2,62 @@ import React from 'react';
 import useGameStore from '../store/gameStore';
 import Avatar from './Avatar';
 
+// A table switch: flipping it cancels everyone's Ready.
+function Switch({
+  label,
+  hint,
+  on,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  on: boolean;
+  disabled?: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      disabled={disabled}
+      onClick={() => onChange(!on)}
+      className="w-full flex items-center gap-3 px-3.5 py-2 rounded-xl bg-[#0a3124]/65 border border-amber-400/10 text-left transition enabled:hover:bg-[#0d3b2b] enabled:cursor-pointer disabled:opacity-50"
+    >
+      <span className="flex-1 min-w-0">
+        <span className="block text-sm font-medium text-amber-50">{label}</span>
+        <span className="block text-[11px] text-emerald-200/60">{hint}</span>
+      </span>
+      <span
+        className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition ${on ? 'bg-amber-500' : 'bg-[#062118] border border-amber-400/25'}`}
+      >
+        <span
+          className={`absolute top-0.5 h-4 w-4 rounded-full shadow transition-all ${on ? 'left-[18px] bg-[#062118]' : 'left-0.5 bg-emerald-200/60'}`}
+        />
+      </span>
+    </button>
+  );
+}
+
 export default function WaitingRoom() {
-  const { lobbyPlayers, myAccount, toggleReady, leaveLobby } = useGameStore();
+  const {
+    lobbyPlayers,
+    lobbyOptions,
+    lobbyStarting,
+    rematchPool,
+    myAccount,
+    toggleReady,
+    leaveLobby,
+    setTableOption,
+    toggleAnon,
+    openProfile,
+  } = useGameStore();
 
   const me = lobbyPlayers.find(p => p.username === myAccount?.username);
   const allReady = lobbyPlayers.length === 4 && lobbyPlayers.every(p => p.ready);
   const waitingCount = lobbyPlayers.filter(p => !p.ready).length;
+  const anonymousMe = lobbyOptions.anonymous || !!me?.anon;
 
   return (
     <div className="game-shell mahjong-felt-bg mahjong-table-frame flex items-center justify-center p-2 sm:p-4">
@@ -30,11 +80,20 @@ export default function WaitingRoom() {
                   : 'bg-[#0a3124]/65 border-amber-400/10'
               }`}
             >
-              <Avatar seed={p.avatarSeed} size={32} highlight={p.ready} />
+              <button
+                onClick={() => openProfile(p.username, p.avatarSeed)}
+                aria-label={`Open ${p.username}'s profile`}
+                className="cursor-pointer rounded-lg flex-shrink-0"
+              >
+                <Avatar seed={p.avatarSeed} size={32} highlight={p.ready} />
+              </button>
               <div className="flex-1 min-w-0">
                 <span className="font-medium text-sm text-amber-50 truncate block">
                   {p.username}
                 </span>
+                {(lobbyOptions.anonymous || p.anon) && (
+                  <span className="text-[10px] text-emerald-200/60">plays anonymously</span>
+                )}
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
                 <span
@@ -52,8 +111,34 @@ export default function WaitingRoom() {
           )}
         </div>
 
+        <div className="space-y-1.5">
+          <Switch
+            label="Historical deal"
+            hint={
+              rematchPool > 0
+                ? 'Replay the cards of a random past game · wins and losses count ×2'
+                : 'Unlocks after more than 20 games'
+            }
+            on={lobbyOptions.rematch}
+            disabled={lobbyStarting || (!lobbyOptions.rematch && rematchPool === 0)}
+            onChange={value => setTableOption('rematch', value)}
+          />
+          <Switch
+            label="Everyone anonymous"
+            hint="All four play as P1–P4; names are shown when the game ends"
+            on={lobbyOptions.anonymous}
+            disabled={lobbyStarting}
+            onChange={value => setTableOption('anonymous', value)}
+          />
+          <p className="text-[10px] text-emerald-200/50 text-center">Changing a switch cancels everyone's Ready.</p>
+        </div>
+
         <div className="text-center min-h-[18px]">
-          {allReady ? (
+          {lobbyStarting ? (
+            <span className="text-amber-300 text-xs font-semibold animate-pulse">
+              Dealing a historical game...
+            </span>
+          ) : allReady ? (
             <span className="text-amber-300 text-xs font-semibold animate-pulse">
               Starting game...
             </span>
@@ -69,22 +154,42 @@ export default function WaitingRoom() {
         </div>
 
         {/* Stays in view when the card scrolls (phones on their side) */}
-        <div className="flex gap-2 sticky -bottom-4 sm:-bottom-6 pt-2 pb-4 sm:pb-6 -mb-4 sm:-mb-6 bg-[#07241b]">
+        <div className="sticky -bottom-4 sm:-bottom-6 pt-2 pb-4 sm:pb-6 -mb-4 sm:-mb-6 bg-[#07241b] space-y-1.5">
+          <div className="flex gap-2">
+            <button
+              onClick={leaveLobby}
+              className="px-4 py-2.5 rounded-xl text-xs font-medium text-emerald-200/70 hover:text-amber-100 bg-[#0b3527]/70 border border-amber-400/15 transition cursor-pointer"
+            >
+              Leave Lobby
+            </button>
+            <button
+              onClick={toggleReady}
+              disabled={lobbyStarting}
+              className={`flex-1 py-2.5 rounded-xl font-semibold transition text-sm shadow-md cursor-pointer disabled:opacity-60 ${
+                me?.ready
+                  ? 'bg-emerald-800/80 hover:bg-emerald-700 text-amber-100 border border-amber-400/25'
+                  : 'bg-amber-500 hover:bg-amber-400 text-[#062118]'
+              }`}
+            >
+              {me?.ready ? 'Cancel Ready' : 'Ready'}
+            </button>
+          </div>
+          {/* Anonymous me: only this player shows as P1, P2… (works even if nobody else turns it on) */}
           <button
-            onClick={leaveLobby}
-            className="px-4 py-2.5 rounded-xl text-xs font-medium text-emerald-200/70 hover:text-amber-100 bg-[#0b3527]/70 border border-amber-400/15 transition cursor-pointer"
-          >
-            Leave Lobby
-          </button>
-          <button
-            onClick={toggleReady}
-            className={`flex-1 py-2.5 rounded-xl font-semibold transition text-sm shadow-md cursor-pointer ${
-              me?.ready
-                ? 'bg-emerald-800/80 hover:bg-emerald-700 text-amber-100 border border-amber-400/25'
-                : 'bg-amber-500 hover:bg-amber-400 text-[#062118]'
+            onClick={toggleAnon}
+            disabled={lobbyOptions.anonymous}
+            aria-pressed={anonymousMe}
+            className={`w-full py-1.5 rounded-xl text-xs font-medium border transition cursor-pointer disabled:cursor-default ${
+              anonymousMe
+                ? 'bg-[#114835] border-amber-400/50 text-amber-100'
+                : 'bg-[#0b3527]/60 border-amber-400/15 text-emerald-200/75 hover:text-amber-100'
             }`}
           >
-            {me?.ready ? 'Cancel Ready' : 'Ready'}
+            {lobbyOptions.anonymous
+              ? 'Everyone plays anonymously'
+              : anonymousMe
+                ? '✓ Anonymous me: you will play as P1, P2…'
+                : 'Anonymous me'}
           </button>
         </div>
       </div>

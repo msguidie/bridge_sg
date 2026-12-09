@@ -22,9 +22,12 @@ export interface TableMetrics {
   handH: number;
   trickW: number;
   trickH: number;
-  chipW: number;
+  chipW: number; // a bid ("3♠")
+  passW: number; // "Pass"
   chipH: number;
-  bidRows: { top: number; side: number; self: number }; // calls per column before wrapping
+  // Calls before wrapping: per row for top and self (written left to right),
+  // per column for the side seats (written top to bottom).
+  bidRows: { top: number; side: number; self: number };
   canHover: boolean; // has a mouse (and so, usually, a keyboard)
 }
 
@@ -44,13 +47,14 @@ export function computeMetrics(width: number, height: number, canHover: boolean)
     handW: Math.round(handH * 0.7),
     trickH,
     trickW: Math.round(trickH * 0.71),
-    chipW: compact ? 30 : 34,
-    chipH: compact ? 15 : 18,
+    chipW: 46,
+    passW: 40,
+    chipH: 26,
     bidRows: portrait
-      ? { top: 6, side: 6, self: 4 }
+      ? { top: 3, side: 6, self: 2 }
       : compact
-        ? { top: 3, side: 5, self: 3 }
-        : { top: 6, side: 8, self: 5 },
+        ? { top: 5, side: 4, self: 6 }
+        : { top: 6, side: 8, self: 6 },
     canHover,
   };
 }
@@ -59,7 +63,8 @@ function readViewport() {
   return { width: window.innerWidth, height: window.innerHeight };
 }
 
-export function useTableMetrics(): TableMetrics {
+// `box`: size the table to a container instead of the window (side-by-side replays).
+export function useTableMetrics(box?: { width: number; height: number } | null): TableMetrics {
   const [viewport, setViewport] = useState(readViewport);
   useEffect(() => {
     const update = () => setViewport(readViewport());
@@ -70,14 +75,11 @@ export function useTableMetrics(): TableMetrics {
       window.removeEventListener('orientationchange', update);
     };
   }, []);
+  const width = box && box.width > 0 ? box.width : viewport.width;
+  const height = box && box.height > 0 ? box.height : viewport.height;
   return useMemo(
-    () =>
-      computeMetrics(
-        viewport.width,
-        viewport.height,
-        window.matchMedia('(hover: hover) and (pointer: fine)').matches,
-      ),
-    [viewport.width, viewport.height],
+    () => computeMetrics(width, height, window.matchMedia('(hover: hover) and (pointer: fine)').matches),
+    [width, height],
   );
 }
 
@@ -93,6 +95,23 @@ export function useElementWidth(ref: React.RefObject<HTMLElement | null>): numbe
     return () => observer.disconnect();
   }, [ref]);
   return width;
+}
+
+export function useElementSize(ref: React.RefObject<HTMLElement | null>): { width: number; height: number } {
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const box = el.getBoundingClientRect();
+      setSize(s => (s.width === box.width && s.height === box.height ? s : { width: box.width, height: box.height }));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref]);
+  return size;
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -138,19 +157,23 @@ function callCount(info: SeatInfo) {
   return info.calls.length + (info.callPending ? 1 : 0);
 }
 
-// How far a seat's calls stick out past its plaque (they are absolutely placed).
-export function callsOverhang(info: SeatInfo, rows: number, metrics: TableMetrics) {
-  const used = Math.min(rows, callCount(info));
-  return Math.max(0, used * (metrics.chipH + 2) - (metrics.compact ? 28 : 36));
+// How far the calls of the top seat (landscape) or your own seat stick out past
+// the plaque: they are absolutely placed, one row per `perRow` calls.
+export function callsOverhang(info: SeatInfo, perRow: number, metrics: TableMetrics) {
+  const count = callCount(info);
+  if (count === 0) return 0;
+  const lines = Math.ceil(count / Math.max(1, perRow));
+  return Math.max(0, lines * (metrics.chipH + 2) - 2 - (metrics.compact ? 28 : 36));
 }
 
-function BidChip({ record, highlight, compact }: { record: BidRecord; highlight: boolean; compact: boolean }) {
-  const base = `flex items-center justify-center rounded-md border font-mono-num leading-none ${
-    compact ? 'text-[10px]' : 'text-[11px]'
-  }`;
+function BidChip({ record, highlight, metrics }: { record: BidRecord; highlight: boolean; metrics: TableMetrics }) {
+  const base = 'flex items-center justify-center rounded-md border font-mono-num leading-none';
   if (record.type === 'PASS') {
     return (
-      <span className={`${base} border-amber-400/10 bg-[#051c14]/70 text-emerald-200/45`} style={{ direction: 'ltr' }}>
+      <span
+        className={`${base} border-amber-400/10 bg-[#051c14]/70 text-emerald-200/45`}
+        style={{ direction: 'ltr', width: metrics.passW, height: metrics.chipH, fontSize: 12 }}
+      >
         Pass
       </span>
     );
@@ -161,45 +184,62 @@ function BidChip({ record, highlight, compact }: { record: BidRecord; highlight:
       className={`${base} font-bold ${
         highlight ? 'border-amber-300 bg-amber-400 text-[#062118]' : 'border-amber-400/25 bg-[#051c14]/85 text-amber-50'
       }`}
-      style={{ direction: 'ltr' }}
+      style={{ direction: 'ltr', width: metrics.chipW, height: metrics.chipH, fontSize: 16 }}
     >
       {record.level}
-      <span className={highlight ? '' : isRedSuit(strain) ? 'text-rose-400' : 'text-amber-100'}>
+      <span
+        className={highlight ? '' : isRedSuit(strain) ? 'text-rose-400' : 'text-amber-100'}
+        style={{ fontSize: strain === 4 ? 15 : 18, marginLeft: 1 }}
+      >
         {STRAIN_SYMBOLS[strain]}
       </span>
     </span>
   );
 }
 
-// One player's calls, round 1 on top; after `rows` rounds it continues in a new column.
-function BidColumn({
+// One player's calls. 'row': left to right, the newest on the right (top and
+// self). 'column': top to bottom (the side seats); after `perLine` calls a
+// new row or column starts.
+function BidCalls({
   info,
-  rows,
+  flow,
+  perLine,
   metrics,
   reverse = false,
 }: {
   info: SeatInfo;
-  rows: number;
+  flow: 'row' | 'column';
+  perLine: number;
   metrics: TableMetrics;
-  reverse?: boolean;
+  reverse?: boolean; // right seat: columns grow leftwards, chips hug the plaque
 }) {
   const count = callCount(info);
   if (count === 0) return null;
+  const per = Math.max(1, Math.min(perLine, count));
+  const style: React.CSSProperties =
+    flow === 'row'
+      ? {
+          gridTemplateColumns: `repeat(${per}, max-content)`,
+          gridAutoRows: `${metrics.chipH}px`,
+        }
+      : {
+          gridAutoFlow: 'column',
+          gridTemplateRows: `repeat(${per}, ${metrics.chipH}px)`,
+          gridAutoColumns: `${metrics.chipW}px`,
+          justifyItems: 'start',
+          direction: reverse ? 'rtl' : 'ltr',
+        };
   return (
-    <div
-      className={`grid gap-0.5 transition-opacity ${info.dimCalls ? 'opacity-70' : ''}`}
-      style={{
-        gridAutoFlow: 'column',
-        gridTemplateRows: `repeat(${Math.min(rows, count)}, ${metrics.chipH}px)`,
-        gridAutoColumns: `${metrics.chipW}px`,
-        direction: reverse ? 'rtl' : 'ltr',
-      }}
-    >
+    <div className={`grid gap-0.5 transition-opacity ${info.dimCalls ? 'opacity-70' : ''}`} style={style}>
       {info.calls.map(({ record, index }) => (
-        <BidChip key={index} record={record} highlight={index === info.highlightCall} compact={metrics.compact} />
+        <BidChip key={index} record={record} highlight={index === info.highlightCall} metrics={metrics} />
       ))}
       {info.callPending && (
-        <span className="rounded-md border border-dashed border-amber-400/60 animate-pulse" aria-label="叫牌中" />
+        <span
+          className="rounded-md border border-dashed border-amber-400/60 animate-pulse"
+          style={{ width: metrics.chipW, height: metrics.chipH }}
+          aria-label="叫牌中"
+        />
       )}
     </div>
   );
@@ -305,12 +345,17 @@ export function Seat({
   const { portrait, bidRows, chipW } = metrics;
 
   if (portrait && side !== 'self') {
-    // Opponents share the top row in portrait; their calls stack underneath.
+    // Opponents share the top row in portrait; their calls sit underneath
+    // (the opposite seat's in rows, the side seats' in columns).
     return (
       <div className="flex flex-col items-center gap-1 min-w-0 max-w-full">
         <SeatPlaque info={info} variant="stack" metrics={metrics} />
         {below}
-        <BidColumn info={info} rows={bidRows.side} metrics={metrics} />
+        {side === 'top' ? (
+          <BidCalls info={info} flow="row" perLine={bidRows.top} metrics={metrics} />
+        ) : (
+          <BidCalls info={info} flow="column" perLine={bidRows.side} metrics={metrics} />
+        )}
       </div>
     );
   }
@@ -328,22 +373,22 @@ export function Seat({
         <SeatPlaque info={info} variant="stack" metrics={metrics} />
         {below}
         <div className="absolute top-0" style={side === 'left' ? { right: 0 } : { left: 0 }}>
-          <BidColumn info={info} rows={bidRows.side} metrics={metrics} reverse={side === 'right'} />
+          <BidCalls info={info} flow="column" perLine={bidRows.side} metrics={metrics} reverse={side === 'right'} />
         </div>
       </div>
     );
   }
 
-  // Top (landscape) hangs its calls down beside the plaque (and its open hand,
-  // if any); self grows them up from the plaque's bottom edge. Either way
-  // round 1 stays on top.
-  const rows = side === 'self' ? bidRows.self : bidRows.top;
+  // Top (landscape) and self write their calls in a row beside the plaque,
+  // the newest on the right. Top's rows hang down from the plaque's top edge;
+  // self's rise from its bottom edge.
+  const perRow = side === 'self' ? bidRows.self : bidRows.top;
   return (
     <div className="relative inline-flex flex-col items-center gap-1 max-w-full">
       <SeatPlaque info={info} variant="row" metrics={metrics} />
       {below}
       <div className="absolute" style={{ left: 'calc(100% + 6px)', ...(side === 'self' ? { bottom: 0 } : { top: 0 }) }}>
-        <BidColumn info={info} rows={rows} metrics={metrics} />
+        <BidCalls info={info} flow="row" perLine={perRow} metrics={metrics} />
       </div>
     </div>
   );
@@ -384,6 +429,28 @@ export function HandText({
           </span>
         );
       })}
+    </div>
+  );
+}
+
+// Shown at the table during a historical rematch (the original stays hidden until the end).
+export function RematchBadge() {
+  return (
+    <span
+      className="inline-flex items-center px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-400/40 text-[11px] font-bold text-amber-200 whitespace-nowrap"
+      title="这副牌来自一局历史牌局 · 输赢 ±2"
+    >
+      历史牌局 ×2
+    </span>
+  );
+}
+
+// A face-down hand (spectators open it with the eye on the plaque).
+export function HiddenHand({ count, metrics }: { count: number; metrics: TableMetrics }) {
+  const size = metrics.compact || metrics.portrait ? 'text-[11px]' : 'text-xs sm:text-sm';
+  return (
+    <div className={`rounded-lg bg-[#051c14]/60 border border-dashed border-amber-400/20 px-2.5 py-1 text-emerald-200/55 ${size}`}>
+      🂠 {count} 张
     </div>
   );
 }
@@ -576,6 +643,7 @@ export function TableLayout({
   insetTop = 0,
   insetBottom = 0,
   children,
+  embedded = false,
 }: {
   metrics: TableMetrics;
   header?: React.ReactNode;
@@ -590,8 +658,9 @@ export function TableLayout({
   insetTop?: number;
   insetBottom?: number;
   children?: React.ReactNode;
+  embedded?: boolean; // fills its container instead of the window
 }) {
-  const shell = 'game-shell table-shell mahjong-felt-bg mahjong-table-frame relative overflow-hidden flex flex-col';
+  const shell = `${embedded ? 'w-full h-full' : 'game-shell'} table-shell mahjong-felt-bg mahjong-table-frame relative overflow-hidden flex flex-col`;
 
   if (metrics.portrait) {
     return (
