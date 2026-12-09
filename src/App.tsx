@@ -9,9 +9,11 @@ import ReplayViewer from './replay/ReplayViewer';
 import CompareView from './replay/CompareView';
 import LiveViewer from './live/LiveViewer';
 import ProfileModal from './seasons/ProfileModal';
+import { useAutoUpdate } from './utils/autoUpdate';
 
 export default function App() {
   const { appPhase, connectionStatus, reconnectAttempts, toasts, removeToast } = useGameStore();
+  useAutoUpdate();
 
   return (
     <div className="game-shell overflow-hidden">

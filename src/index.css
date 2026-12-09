@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* Phones held sideways: very little height, plenty of width */
+@custom-variant short (@media (orientation: landscape) and (max-height: 500px));
+
 @layer base {
   :root {
     --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
