@@ -750,19 +750,37 @@ function lobbyEntry(socket) {
   return waitingRoom.players.find(x => x.socketId === socket.id) || null;
 }
 
+// A page loaded before pages could update themselves keeps running its old
+// code: the game works there, but without the newer screens (lobby switches,
+// replay after the game...). Current pages send `client` when they log in;
+// the others are asked to refresh, through a message every version shows.
+const CLIENT_VERSION = 2;
+const REFRESH_MESSAGE = '网页有新版本，请刷新（存到主屏幕的请从后台划掉再打开）';
+
+function askOutdatedToRefresh(socket) {
+  if (socket.data.clientVersion >= CLIENT_VERSION) return;
+  const now = Date.now();
+  if (now - (socket.data.refreshAskedAt || 0) < 30000) return; // login + lobby: once
+  socket.data.refreshAskedAt = now;
+  socket.emit('action_error', { message: REFRESH_MESSAGE });
+}
+
 io.on('connection', socket => {
-  handle(socket, 'login', async ({ username }, ack) => {
+  handle(socket, 'login', async ({ username, client }, ack) => {
+    socket.data.clientVersion = Number(client) || 0;
     if (!(await awaitData())) return ack({ error: LOADING_ERROR, retry: true });
     await accountStore.refreshIfStale();
     const acct = accountStore.get(username);
     if (!acct) return ack({ error: 'Account not found' });
     socketUsers.set(socket.id, acct.username);
     ack({ ok: true, success: true, account: accountWithSeason(acct), inGame: !!findActiveGame(acct.username) });
+    askOutdatedToRefresh(socket);
   });
 
   handle(socket, 'enter_lobby', (_payload, ack) => {
     const username = socketUsers.get(socket.id);
     if (!username) return ack({ action: 'error', error: 'Login required' });
+    askOutdatedToRefresh(socket);
     const acct = accountStore.get(username);
     if (!acct) return ack({ action: 'error', error: 'Account not found' });
     leaveSpectating(socket);
