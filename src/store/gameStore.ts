@@ -73,6 +73,8 @@ interface LoginResponse {
 // remembers whether this tab was in the lobby or a game.
 const USERNAME_KEY = 'sgb.username';
 const SEATED_KEY = 'sgb.seated';
+// Sent at login; the server asks pages without it (older code) to refresh.
+const CLIENT_VERSION = 2;
 
 function readStorage(store: () => Storage, key: string): string | null {
   try {
@@ -292,7 +294,9 @@ const useGameStore = create<GameStore>((set, get) => {
     return new Promise(resolve => {
       socket
         .timeout(CONNECTION_CONFIG.ACK_TIMEOUT)
-        .emit('login', { username }, (err: Error | null, res: LoginResponse) => resolve(err ? null : res));
+        .emit('login', { username, client: CLIENT_VERSION }, (err: Error | null, res: LoginResponse) =>
+          resolve(err ? null : res),
+        );
     });
   }
 
