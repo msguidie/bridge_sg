@@ -1064,17 +1064,10 @@ process.once('SIGINT', () => void shutdown('SIGINT'));
 
 if (require.main === module) {
   const PORT = process.env.PORT || 10000;
+  // No keep-alive ping: a free Render instance may sleep after 15 minutes
+  // without visitors (the login screen waits while it wakes up).
   server.listen(PORT, () => {
     console.log(`Singaporean Bridge Server listening on port ${PORT}`);
-
-    // Self-ping keeps a free Render instance awake. Set KEEP_AWAKE=0 to let it
-    // sleep when idle (saves free instance hours; first visit then waits ~1 min).
-    const RENDER_URL = process.env.RENDER_EXTERNAL_URL;
-    if (RENDER_URL && process.env.KEEP_AWAKE !== '0') {
-      setInterval(() => {
-        fetch(`${RENDER_URL}/health`).catch(() => {});
-      }, 5 * 60 * 1000);
-    }
   });
 }
 

@@ -465,9 +465,30 @@ const useGameStore = create<GameStore>((set, get) => {
     set({ appPhase: back });
   }
 
+  // A tab left open in the background keeps answering the server's pings, and
+  // that alone keeps a free Render instance from ever going to sleep. After 10
+  // minutes in the background, outside a running game, let the connection go;
+  // coming back reconnects (probeConnection) and signs in again.
+  const IDLE_DISCONNECT_MS = 10 * 60 * 1000;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function releaseIfIdle() {
+    idleTimer = null;
+    if (document.visibilityState !== 'hidden') return;
+    const { socket, appPhase, gameState } = get();
+    if (appPhase === 'GAME' && gameState && gameState.phase !== 'GAME_OVER') {
+      idleTimer = setTimeout(releaseIfIdle, IDLE_DISCONNECT_MS); // ask again after the game
+      return;
+    }
+    if (socket?.connected) socket.disconnect();
+  }
+
   if (typeof window !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
       if (document.visibilityState === 'visible') probeConnection();
+      else idleTimer = setTimeout(releaseIfIdle, IDLE_DISCONNECT_MS);
     });
     window.addEventListener('online', probeConnection);
   }
